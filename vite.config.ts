@@ -39,6 +39,9 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // Allow preview/proxy hosts (e.g. sandbox *.e2b.app) so the dev server
+      // does not reject requests with HTTP 403 "Blocked request".
+      allowedHosts: ['.e2b.app', 'localhost', '127.0.0.1'],
     },
   };
 });
