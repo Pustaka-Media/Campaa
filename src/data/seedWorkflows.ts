@@ -1,0 +1,553 @@
+import type {
+  ApiConnectorTemplate,
+  NodeCategory,
+  WorkflowDefinition,
+} from '../types/workflow';
+
+export interface NodePaletteItem {
+  type: string;
+  title: string;
+  subtitle: string;
+  category: NodeCategory;
+  description: string;
+  defaultConfig: Record<string, unknown>;
+}
+
+export const NODE_PALETTE: NodePaletteItem[] = [
+  {
+    type: 'webhook_trigger',
+    title: 'Webhook Real-Time',
+    subtitle: 'Pemicu Event HTTP',
+    category: 'trigger',
+    description: 'Menerima data JSON masuk secara instan dari aplikasi eksternal.',
+    defaultConfig: {
+      triggerKind: 'webhook',
+      webhookPath: '/api/sandbox/orders',
+      samplePayload: JSON.stringify(
+        {
+          orderId: 'INV-2026-8841',
+          customer: 'PT Nusantara Logistik',
+          amount: 4850000,
+          items: 12,
+          channel: 'Tokopedia API',
+        },
+        null,
+        2,
+      ),
+    },
+  },
+  {
+    type: 'schedule_24x7',
+    title: 'Jadwal Agen 24/7',
+    subtitle: 'Polling Otomatis',
+    category: 'trigger',
+    description: 'Menjalankan agen secara berkala 24 jam tanpa henti.',
+    defaultConfig: {
+      triggerKind: 'schedule',
+      intervalSeconds: 30,
+      samplePayload: JSON.stringify(
+        {
+          checkTime: '2026-12-03T13:00:00Z',
+          source: 'Cron Monitor 24/7',
+        },
+        null,
+        2,
+      ),
+    },
+  },
+  {
+    type: 'gemini_agent',
+    title: 'Agen AI Otonom',
+    subtitle: 'Penalaran Gemini',
+    category: 'ai_agent',
+    description: 'Menganalisis payload, mengambil keputusan, dan menyusun respon terstruktur.',
+    defaultConfig: {
+      model: 'gemini-4-hydrogen',
+      systemPrompt:
+        'Anda adalah agen otomatisasi operasional. Analisis data masuk dan kembalikan JSON dengan field priority ("tinggi"|"normal"), summary, dan recommendedAction.',
+      userPromptTemplate: 'Analisis payload berikut:\n{{input}}',
+    },
+  },
+  {
+    type: 'http_request',
+    title: 'Integrasi HTTP API',
+    subtitle: 'REST / GraphQL / Auth',
+    category: 'http_api',
+    description: 'Kirim atau ambil data ke API eksternal dengan header & autentikasi lengkap.',
+    defaultConfig: {
+      method: 'POST',
+      url: '/api/sandbox/crm-webhook',
+      authType: 'bearer',
+      authHeaderName: 'Authorization',
+      headersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+      bodyJson: JSON.stringify(
+        {
+          event: 'workflow_sync',
+          summary: '{{ai.summary}}',
+          priority: '{{ai.priority}}',
+        },
+        null,
+        2,
+      ),
+    },
+  },
+  {
+    type: 'branch_condition',
+    title: 'Cabang Kondisi',
+    subtitle: 'Router Logika',
+    category: 'condition',
+    description: 'Mengarahkan alur ke jalur True atau False berdasarkan aturan data.',
+    defaultConfig: {
+      conditionExpression: 'input.amount > 1000000',
+    },
+  },
+  {
+    type: 'json_transform',
+    title: 'Transformasi Data',
+    subtitle: 'Pemetaan & Format',
+    category: 'transform',
+    description: 'Membersihkan, menggabungkan, atau memformat ulang struktur JSON.',
+    defaultConfig: {
+      transformMappingJson: JSON.stringify(
+        {
+          id_referensi: '{{input.orderId}}',
+          ringkasan_ai: '{{ai.summary}}',
+          status_sinkron: 'tervalidasi',
+        },
+        null,
+        2,
+      ),
+    },
+  },
+  {
+    type: 'app_connector',
+    title: 'Konektor Aplikasi',
+    subtitle: 'WhatsApp / Slack / Sheet',
+    category: 'connector',
+    description: 'Kirim notifikasi atau tulis baris data ke aplikasi bisnis populer.',
+    defaultConfig: {
+      serviceName: 'WhatsApp Business API',
+      actionName: 'Kirim Pesan Template',
+      targetEndpoint: '/api/sandbox/crm-webhook',
+      messageTemplate:
+        'Notifikasi Otomatis: {{ai.summary}} (Prioritas: {{ai.priority}})',
+    },
+  },
+  {
+    type: 'app_connector',
+    title: 'Google Workspace Action',
+    subtitle: 'Docs / Calendar / Gmail / Chat',
+    category: 'connector',
+    description: 'Kirim email via Gmail, buat dokumen Docs, jadwalkan Calendar, atau kirim chat.',
+    defaultConfig: {
+      serviceName: 'Google Workspace',
+      actionName: 'Kirim Notifikasi Gmail',
+      targetEndpoint: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+      messageTemplate: 'Pemberitahuan Otomatis KinetikFlow: {{ai.summary}}',
+    },
+  },
+];
+
+export const SEED_WORKFLOWS: WorkflowDefinition[] = [
+  {
+    id: 'wf-order-ai-24x7',
+    name: 'Otomasi Pesanan & Agen AI 24/7',
+    description:
+      'Memantau pesanan masuk real-time, menilai risiko & prioritas dengan Agen AI, lalu sinkron ke CRM dan WhatsApp.',
+    active24x7: true,
+    scheduleIntervalSec: 45,
+    triggerType: 'webhook',
+    updatedAt: '2026-12-03T12:40:00Z',
+    nodes: [
+      {
+        id: 'node-trigger-1',
+        type: 'webhook_trigger',
+        title: 'Webhook Pesanan Masuk',
+        subtitle: 'POST /webhook/orders',
+        category: 'trigger',
+        x: 70,
+        y: 220,
+        config: {
+          triggerKind: 'webhook',
+          webhookPath: '/api/sandbox/orders',
+          samplePayload: JSON.stringify(
+            {
+              orderId: 'INV-2026-9042',
+              customer: 'CV Karya Mandiri',
+              amount: 6250000,
+              paymentMethod: 'QRIS Enterprise',
+              channel: 'Marketplace API',
+            },
+            null,
+            2,
+          ),
+        },
+      },
+      {
+        id: 'node-ai-2',
+        type: 'gemini_agent',
+        title: 'Agen AI Klasifikasi',
+        subtitle: 'Gemini 4 Hydrogen',
+        category: 'ai_agent',
+        x: 380,
+        y: 220,
+        config: {
+          model: 'gemini-4-hydrogen',
+          systemPrompt:
+            'Analisis pesanan bisnis dan kembalikan JSON ringkas berisi priority ("tinggi" jika amount >= 3000000, else "normal"), riskScore (0-100), dan summary dalam bahasa Indonesia.',
+          userPromptTemplate: 'Data pesanan masuk:\n{{input}}',
+        },
+      },
+      {
+        id: 'node-cond-3',
+        type: 'branch_condition',
+        title: 'Filter Nilai Transaksi',
+        subtitle: 'amount > 3.000.000',
+        category: 'condition',
+        x: 690,
+        y: 220,
+        config: {
+          conditionExpression: 'input.amount > 3000000',
+        },
+      },
+      {
+        id: 'node-conn-4a',
+        type: 'app_connector',
+        title: 'Notifikasi WhatsApp VIP',
+        subtitle: 'WhatsApp Business API',
+        category: 'connector',
+        x: 1010,
+        y: 120,
+        config: {
+          serviceName: 'WhatsApp Business API',
+          actionName: 'Kirim Alert Tim Sales',
+          targetEndpoint: '/api/sandbox/crm-webhook',
+          messageTemplate:
+            'Pesanan VIP {{input.orderId}} dari {{input.customer}} senilai Rp{{input.amount}}. Ringkasan AI: {{ai.summary}}',
+        },
+      },
+      {
+        id: 'node-http-4b',
+        type: 'http_request',
+        title: 'Catat ke API ERP & Sheet',
+        subtitle: 'POST /api/sandbox/crm-webhook',
+        category: 'http_api',
+        x: 1010,
+        y: 320,
+        config: {
+          method: 'POST',
+          url: '/api/sandbox/crm-webhook',
+          authType: 'bearer',
+          authHeaderName: 'Authorization',
+          headersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+          bodyJson: JSON.stringify(
+            {
+              orderId: '{{input.orderId}}',
+              customer: '{{input.customer}}',
+              priority: '{{ai.priority}}',
+              summary: '{{ai.summary}}',
+            },
+            null,
+            2,
+          ),
+        },
+      },
+    ],
+    edges: [
+      { id: 'edge-1-2', source: 'node-trigger-1', target: 'node-ai-2', sourcePort: 'default' },
+      { id: 'edge-2-3', source: 'node-ai-2', target: 'node-cond-3', sourcePort: 'default' },
+      {
+        id: 'edge-3-4a',
+        source: 'node-cond-3',
+        target: 'node-conn-4a',
+        sourcePort: 'true',
+        label: 'True (VIP)',
+      },
+      {
+        id: 'edge-3-4b',
+        source: 'node-cond-3',
+        target: 'node-http-4b',
+        sourcePort: 'default',
+        label: 'Selalu Catat',
+      },
+    ],
+  },
+  {
+    id: 'wf-market-monitor',
+    name: 'Monitor Harga & Riset API Real-Time',
+    description:
+      'Mengambil feed harga dari API eksternal setiap 60 detik, menormalkan struktur JSON, lalu merangkum insight.',
+    active24x7: false,
+    scheduleIntervalSec: 60,
+    triggerType: 'schedule',
+    updatedAt: '2026-12-03T11:20:00Z',
+    nodes: [
+      {
+        id: 'm-1',
+        type: 'schedule_24x7',
+        title: 'Jadwal Tiap 60 Detik',
+        subtitle: 'Agen Polling 24/7',
+        category: 'trigger',
+        x: 80,
+        y: 220,
+        config: {
+          triggerKind: 'schedule',
+          intervalSeconds: 60,
+          samplePayload: JSON.stringify({ region: 'ID-JKT', currency: 'IDR' }, null, 2),
+        },
+      },
+      {
+        id: 'm-2',
+        type: 'http_request',
+        title: 'Ambil Feed Pasar',
+        subtitle: 'GET /api/sandbox/market-feed',
+        category: 'http_api',
+        x: 390,
+        y: 220,
+        config: {
+          method: 'GET',
+          url: '/api/sandbox/market-feed',
+          authType: 'none',
+          headersJson: JSON.stringify({ Accept: 'application/json' }, null, 2),
+          bodyJson: '',
+        },
+      },
+      {
+        id: 'm-3',
+        type: 'gemini_agent',
+        title: 'Agen Ringkas Tren',
+        subtitle: 'Gemini 4 Hydrogen',
+        category: 'ai_agent',
+        x: 700,
+        y: 220,
+        config: {
+          model: 'gemini-4-hydrogen',
+          systemPrompt:
+            'Ringkas perubahan harga komoditas/layanan dari feed API dalam 2 kalimat ringkas bahasa Indonesia.',
+          userPromptTemplate: 'Data feed terbaru:\n{{lastOutput}}',
+        },
+      },
+    ],
+    edges: [
+      { id: 'me-1', source: 'm-1', target: 'm-2', sourcePort: 'default' },
+      { id: 'me-2', source: 'm-2', target: 'm-3', sourcePort: 'default' },
+    ],
+  },
+];
+
+export const API_CONNECTOR_CATALOG: ApiConnectorTemplate[] = [
+  {
+    id: 'conn-sandbox-market',
+    name: 'Kinetik Market Feed (Live Sandbox)',
+    vendor: 'KinetikFlow Sandbox',
+    category: 'AI & Data',
+    method: 'GET',
+    baseUrl: '/api/sandbox/market-feed',
+    authType: 'none',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ Accept: 'application/json' }, null, 2),
+    sampleBodyJson: '',
+    description: 'Endpoint feed harga & metrik real-time siap uji langsung tanpa kredensial.',
+  },
+  {
+    id: 'conn-sandbox-crm',
+    name: 'CRM & ERP Webhook Receiver',
+    vendor: 'KinetikFlow Sandbox',
+    category: 'Developer',
+    method: 'POST',
+    baseUrl: '/api/sandbox/crm-webhook',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify(
+      { 'Content-Type': 'application/json', 'X-Source': 'KinetikFlow-Agent' },
+      null,
+      2,
+    ),
+    sampleBodyJson: JSON.stringify(
+      {
+        event: 'customer.updated',
+        customerName: 'PT Sinar Abadi',
+        priority: 'tinggi',
+      },
+      null,
+      2,
+    ),
+    description: 'Menerima event sinkronisasi CRM, validasi payload, dan mengembalikan ID transaksi.',
+  },
+  {
+    id: 'conn-whatsapp',
+    name: 'WhatsApp Cloud API',
+    vendor: 'Meta Business',
+    category: 'Messaging',
+    method: 'POST',
+    baseUrl: 'https://graph.facebook.com/v21.0/YOUR_PHONE_ID/messages',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        messaging_product: 'whatsapp',
+        to: '6281234567890',
+        type: 'text',
+        text: { body: 'Halo! Pesanan Anda sedang diproses otomatis.' },
+      },
+      null,
+      2,
+    ),
+    description: 'Kirim notifikasi WhatsApp otomatis ke pelanggan atau tim operasional.',
+  },
+  {
+    id: 'conn-telegram',
+    name: 'Telegram Bot API',
+    vendor: 'Telegram',
+    category: 'Messaging',
+    method: 'POST',
+    baseUrl: 'https://api.telegram.org/botYOUR_BOT_TOKEN/sendMessage',
+    authType: 'none',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        chat_id: '@operasional_channel',
+        text: 'Laporan Agen AI 24/7: Semua sistem sinkronisasi berjalan normal.',
+      },
+      null,
+      2,
+    ),
+    description: 'Kirim alert real-time, laporan berkala, dan tombol interaktif ke grup Telegram.',
+  },
+  {
+    id: 'conn-sheets',
+    name: 'Google Sheets Append API',
+    vendor: 'Google Workspace',
+    category: 'Productivity',
+    method: 'POST',
+    baseUrl: 'https://sheets.googleapis.com/v4/spreadsheets/SPREADSHEET_ID/values/Sheet1!A1:append',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        values: [['2026-12-03', 'INV-9042', 'Rp6.250.000', 'VIP']],
+      },
+      null,
+      2,
+    ),
+    description: 'Tambahkan baris log, transaksi, atau hasil analisis AI ke spreadsheet secara otomatis.',
+  },
+  {
+    id: 'conn-midtrans',
+    name: 'Midtrans Status & Payment API',
+    vendor: 'Midtrans',
+    category: 'Payments',
+    method: 'GET',
+    baseUrl: 'https://api.sandbox.midtrans.com/v2/ORDER_ID/status',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ Accept: 'application/json' }, null, 2),
+    sampleBodyJson: '',
+    description: 'Verifikasi status pembayaran QRIS, Virtual Account, dan kartu kredit real-time.',
+  },
+  {
+    id: 'conn-gdocs',
+    name: 'Google Docs Document Creation',
+    vendor: 'Google Workspace',
+    category: 'Productivity',
+    method: 'POST',
+    baseUrl: 'https://docs.googleapis.com/v1/documents',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        title: 'Laporan Analisis Otomatis {{ai.summary}}',
+      },
+      null,
+      2,
+    ),
+    description: 'Buat dokumen Google Docs baru secara otomatis dengan hasil ringkasan Agen AI.',
+  },
+  {
+    id: 'conn-gcalendar',
+    name: 'Google Calendar Event Scheduler',
+    vendor: 'Google Workspace',
+    category: 'Productivity',
+    method: 'POST',
+    baseUrl: 'https://www.googleapis.com/calendar/v3/calendars/primary/events',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        summary: 'Follow-Up Pesanan: {{input.orderId}}',
+        description: 'Prioritas: {{ai.priority}}. Dijadwalkan otomatis oleh KinetikFlow.',
+        start: { dateTime: '2026-12-04T09:00:00+07:00' },
+        end: { dateTime: '2026-12-04T10:00:00+07:00' },
+      },
+      null,
+      2,
+    ),
+    description: 'Jadwalkan rapat, pengingat, atau agenda follow-up langsung di Google Calendar.',
+  },
+  {
+    id: 'conn-gmail',
+    name: 'Gmail Send Notification API',
+    vendor: 'Google Workspace',
+    category: 'Messaging',
+    method: 'POST',
+    baseUrl: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        to: 'klien@perusahaan.com',
+        subject: 'Notifikasi Otomatis KinetikFlow',
+        body: 'Status alur kerja: {{ai.summary}}',
+      },
+      null,
+      2,
+    ),
+    description: 'Kirim notifikasi email transaksi dan peringatan sistem via akun Gmail Anda.',
+  },
+  {
+    id: 'conn-gchat',
+    name: 'Google Chat Space Webhook / Message',
+    vendor: 'Google Workspace',
+    category: 'Messaging',
+    method: 'POST',
+    baseUrl: 'https://chat.googleapis.com/v1/spaces/SPACE_ID/messages',
+    authType: 'bearer',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        text: '🚀 Alert Alur Kerja: {{ai.summary}} [Prioritas: {{ai.priority}}]',
+      },
+      null,
+      2,
+    ),
+    description: 'Kirim pesan real-time ke ruang kerja Google Chat untuk koordinasi tim operasional.',
+  },
+  {
+    id: 'conn-cloud-db',
+    name: 'Managed Cloud Database (Firestore / SQL)',
+    vendor: 'Google Cloud Platform',
+    category: 'AI & Data',
+    method: 'POST',
+    baseUrl: '/api/workflows',
+    authType: 'none',
+    authHeaderName: 'Authorization',
+    sampleHeadersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
+    sampleBodyJson: JSON.stringify(
+      {
+        table: 'workflow_events',
+        action: 'upsert',
+        data: { timestamp: '2026-12-03T13:30:00Z', status: 'verified' },
+      },
+      null,
+      2,
+    ),
+    description: 'Simpan dan query record alur kerja ke basis data terkelola dengan latensi rendah.',
+  },
+];

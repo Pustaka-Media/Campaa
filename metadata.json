@@ -1,0 +1,6 @@
+{
+  "name": "KinetikFlow — AI Agent & Visual Workflow Studio",
+  "description": "Studio otomatisasi alur kerja visual 24/7 dengan agen AI otonom dan integrasi API real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

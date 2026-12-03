@@ -1,0 +1,61 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidWorkflow(data) {
+      return data.keys().hasAll(['id', 'userId', 'name', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'name', 'description', 'active24x7', 'scheduleIntervalSec', 'triggerType', 'updatedAt', 'nodes', 'edges']) &&
+        data.id is string && data.id.size() <= 128 &&
+        data.userId is string && data.userId == request.auth.uid &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
+        (!data.keys().has('description') || (data.description is string && data.description.size() <= 512));
+    }
+
+    function isValidExecution(data) {
+      return data.keys().hasAll(['id', 'workflowId', 'userId', 'startedAt', 'status']) &&
+        data.keys().hasOnly(['id', 'workflowId', 'userId', 'workflowName', 'startedAt', 'finishedAt', 'totalDurationMs', 'status', 'triggerSource', 'stepsJson']) &&
+        data.id is string && data.id.size() <= 128 &&
+        data.workflowId is string && data.workflowId.size() <= 128 &&
+        data.userId is string && data.userId == request.auth.uid &&
+        data.status is string && (data.status == 'success' || data.status == 'error');
+    }
+
+    match /workflows/{workflowId} {
+      allow get: if isOwner(resource.data.userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidWorkflow(request.resource.data);
+      allow update: if isSignedIn() && resource.data.userId == request.auth.uid &&
+        isValidWorkflow(request.resource.data) &&
+        request.resource.data.userId == resource.data.userId;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    match /executions/{executionId} {
+      allow get: if isOwner(resource.data.userId);
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidExecution(request.resource.data);
+      allow update: if false;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    match /test/connection {
+      allow read: if true;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

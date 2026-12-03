@@ -1,0 +1,50 @@
+{
+  "entities": {
+    "Workflow": {
+      "title": "Workflow Definition",
+      "description": "Definition of an automation workflow and its graph nodes and edges",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "name": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 512 },
+        "active24x7": { "type": "boolean" },
+        "scheduleIntervalSec": { "type": "number" },
+        "triggerType": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "nodes": { "type": "string" },
+        "edges": { "type": "string" }
+      },
+      "required": ["id", "userId", "name", "updatedAt"]
+    },
+    "ExecutionRun": {
+      "title": "Execution Run Log",
+      "description": "Log of workflow execution run and steps",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "workflowId": { "type": "string" },
+        "userId": { "type": "string" },
+        "workflowName": { "type": "string" },
+        "startedAt": { "type": "string" },
+        "finishedAt": { "type": "string" },
+        "totalDurationMs": { "type": "number" },
+        "status": { "type": "string" },
+        "triggerSource": { "type": "string" },
+        "stepsJson": { "type": "string" }
+      },
+      "required": ["id", "workflowId", "userId", "startedAt", "status"]
+    }
+  },
+  "firestore": {
+    "/workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/Workflow" },
+      "description": "Workflows created by users"
+    },
+    "/executions/{executionId}": {
+      "schema": { "$ref": "#/entities/ExecutionRun" },
+      "description": "Execution run audits and logs"
+    }
+  }
+}
