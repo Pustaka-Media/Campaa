@@ -104,17 +104,17 @@ export const db = getFirestore(app, databaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
-// Scopes for Google Workspace & Drive integration
+// Scopes for Google Workspace & Drive integration.
+// [K5] Prinsip least-privilege: hanya scope yang benar-benar dipakai fitur.
+// - drive.file (BUKAN drive penuh): akses hanya file yang dibuat aplikasi ini.
+// - gmail.send saja (modify/readonly tidak dipakai fitur saat ini).
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive',
   'https://www.googleapis.com/auth/documents',
   'https://www.googleapis.com/auth/calendar.events',
-  'https://www.googleapis.com/auth/chat.messages',
   'https://www.googleapis.com/auth/chat.spaces',
-  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/chat.messages',
   'https://www.googleapis.com/auth/gmail.send',
-  'https://www.googleapis.com/auth/gmail.readonly',
 ];
 
 WORKSPACE_SCOPES.forEach((scope) => {

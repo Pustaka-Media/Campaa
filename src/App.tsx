@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   Bot,
   GitBranch,
@@ -15,12 +15,8 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { Agents24x7View } from './components/Agents24x7View';
 import { AiAssistantDrawer } from './components/AiAssistantDrawer';
-import { ApiCatalogView } from './components/ApiCatalogView';
 import { ExecutionDrawer } from './components/ExecutionDrawer';
-import { GoogleWorkspaceHub } from './components/GoogleWorkspaceHub';
-import { ExecutionHistoryView } from './components/ExecutionHistoryView';
 import { NodeInspector } from './components/NodeInspector';
 import { type AppView, type SyncStatus, TopBar } from './components/TopBar';
 import { WorkflowCanvas } from './components/WorkflowCanvas';
@@ -46,9 +42,38 @@ import type {
   WorkflowDefinition,
   WorkflowNode,
 } from './types/workflow';
-import { autoLayoutNodes } from './utils/workflowEngine';
+import { apiFetch } from './lib/api';
+import {
+  autoLayoutNodes,
+  getTopologicalOrder,
+  validateWorkflowGraph,
+} from './utils/workflowEngine';
+
+// [U3] Code-splitting: view berat dimuat per-chunk saat pertama diakses,
+// memangkas initial bundle (sebelumnya satu chunk ~935 kB).
+const Agents24x7View = lazy(() =>
+  import('./components/Agents24x7View').then((m) => ({ default: m.Agents24x7View })),
+);
+const ApiCatalogView = lazy(() =>
+  import('./components/ApiCatalogView').then((m) => ({ default: m.ApiCatalogView })),
+);
+const ExecutionHistoryView = lazy(() =>
+  import('./components/ExecutionHistoryView').then((m) => ({ default: m.ExecutionHistoryView })),
+);
+const GoogleWorkspaceHub = lazy(() =>
+  import('./components/GoogleWorkspaceHub').then((m) => ({ default: m.GoogleWorkspaceHub })),
+);
 
 const STORAGE_KEY = 'kinetikflow_workflows_v1';
+const DARK_MODE_KEY = 'kinetikflow_dark_v1';
+
+function ViewFallback() {
+  return (
+    <div className="flex-1 flex items-center justify-center bg-slate-50 dark:bg-slate-950">
+      <Loader2 className="w-5 h-5 animate-spin text-slate-400" aria-label="Memuat tampilan" />
+    </div>
+  );
+}
 
 function getPaletteIcon(category: NodeCategory) {
   switch (category) {
@@ -68,7 +93,14 @@ function getPaletteIcon(category: NodeCategory) {
 }
 
 export default function App() {
-  const [darkMode, setDarkMode] = useState(false);
+  // Dark mode dipertahankan antar-reload. [U5]
+  const [darkMode, setDarkMode] = useState(() => {
+    try {
+      return localStorage.getItem(DARK_MODE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [activeView, setActiveView] = useState<AppView>('editor');
 
   // Firebase Auth & Cloud Firestore sync state
@@ -123,13 +155,18 @@ export default function App() {
   const selectedNode =
     activeWorkflow?.nodes.find((n) => n.id === selectedNodeId) ?? null;
 
-  // Sync dark mode class on <html>
+  // Sync dark mode class on <html> + persist preferensi [U5]
   useEffect(() => {
     const root = document.documentElement;
     if (darkMode) {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(DARK_MODE_KEY, darkMode ? '1' : '0');
+    } catch {
+      // abaikan storage error
     }
   }, [darkMode]);
 
@@ -218,18 +255,25 @@ export default function App() {
     };
   }, [currentUser]);
 
-  // Initial fetch of execution history from server
+  // Polling riwayat eksekusi dari server. [L6] Gabungkan (dedupe by id)
+  // dengan riwayat Firestore alih-alih mengabaikan hasil polling.
   const fetchExecutions = async () => {
     try {
-      const resp = await fetch('/api/executions');
-      if (resp.ok) {
-        const data = await resp.json();
-        if (Array.isArray(data.executions) && data.executions.length > 0) {
-          setExecutions((prev) => (prev.length > 0 ? prev : data.executions));
-          if (!latestRun && data.executions[0]) {
-            setLatestRun(data.executions[0]);
-          }
-        }
+      const resp = await apiFetch('/api/executions');
+      if (!resp.ok) return;
+      const data = (await resp.json()) as { executions?: ExecutionRun[] };
+      const serverRuns = Array.isArray(data.executions) ? data.executions : null;
+      if (!serverRuns || serverRuns.length === 0) return;
+      setExecutions((prev) => {
+        const byId = new Map<string, ExecutionRun>();
+        for (const run of serverRuns) byId.set(run.id, run);
+        for (const run of prev) if (!byId.has(run.id)) byId.set(run.id, run);
+        return Array.from(byId.values()).sort(
+          (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+        );
+      });
+      if (!latestRun && serverRuns[0]) {
+        setLatestRun(serverRuns[0]);
       }
     } catch {
       // ignore offline polling errors
@@ -272,7 +316,7 @@ export default function App() {
   };
 
   const handleAddNodeFromPalette = (item: NodePaletteItem) => {
-    const id = `node-${Date.now().toString(36)}`;
+    const id = `node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const offsetCount = activeWorkflow.nodes.length;
     const newNode: WorkflowNode = {
       id,
@@ -285,16 +329,17 @@ export default function App() {
       config: structuredClone(item.defaultConfig),
     };
 
-    const lastNode = activeWorkflow.nodes[activeWorkflow.nodes.length - 1];
+    // [F2] Jangkarkan dari node yang SEDANG DIPILIH, bukan node terakhir.
+    const anchorNode = activeWorkflow.nodes.find((n) => n.id === selectedNodeId) ?? null;
     updateActiveWorkflow((wf) => ({
       ...wf,
       nodes: [...wf.nodes, newNode],
-      edges: lastNode
+      edges: anchorNode
         ? [
             ...wf.edges,
             {
               id: `edge-${Date.now().toString(36)}`,
-              source: lastNode.id,
+              source: anchorNode.id,
               target: id,
               sourcePort: 'default',
             },
@@ -305,7 +350,7 @@ export default function App() {
   };
 
   const handleAddConnectorToWorkflow = (tpl: ApiConnectorTemplate) => {
-    const id = `node-api-${Date.now().toString(36)}`;
+    const id = `node-api-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const offsetCount = activeWorkflow.nodes.length;
     const newNode: WorkflowNode = {
       id,
@@ -324,16 +369,17 @@ export default function App() {
         bodyJson: tpl.sampleBodyJson,
       },
     };
-    const lastNode = activeWorkflow.nodes[activeWorkflow.nodes.length - 1];
+    // [F2] Sama seperti palet: jangkar dari node terpilih.
+    const anchorNode = activeWorkflow.nodes.find((n) => n.id === selectedNodeId) ?? null;
     updateActiveWorkflow((wf) => ({
       ...wf,
       nodes: [...wf.nodes, newNode],
-      edges: lastNode
+      edges: anchorNode
         ? [
             ...wf.edges,
             {
               id: `edge-${Date.now().toString(36)}`,
-              source: lastNode.id,
+              source: anchorNode.id,
               target: id,
               sourcePort: 'default',
             },
@@ -351,7 +397,7 @@ export default function App() {
   const handleDuplicateNode = (id: string) => {
     const orig = activeWorkflow.nodes.find((n) => n.id === id);
     if (!orig) return;
-    const copyId = `node-${Date.now().toString(36)}`;
+    const copyId = `node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const copy: WorkflowNode = {
       ...structuredClone(orig),
       id: copyId,
@@ -387,6 +433,28 @@ export default function App() {
         (e.sourcePort ?? 'default') === sourcePort,
     );
     if (exists) return;
+
+    // [L5] Tolak self-connection & koneksi yang menciptakan siklus.
+    if (sourceId === targetId) {
+      setBannerMessage({
+        type: 'error',
+        text: 'Node tidak dapat disambungkan ke dirinya sendiri.',
+      });
+      return;
+    }
+    const candidateEdges = [
+      ...activeWorkflow.edges,
+      { id: 'edge-preview', source: sourceId, target: targetId, sourcePort },
+    ];
+    const { hasCycle } = getTopologicalOrder(activeWorkflow.nodes, candidateEdges);
+    if (hasCycle) {
+      setBannerMessage({
+        type: 'error',
+        text: 'Koneksi ditolak: akan menciptakan siklus (cycle) pada alur kerja. Hubungkan node secara berurutan tanpa kembali ke node sebelumnya.',
+      });
+      return;
+    }
+
     updateActiveWorkflow((wf) => ({
       ...wf,
       edges: [
@@ -467,7 +535,14 @@ export default function App() {
       try {
         await deleteWorkflowFromFirestore(workflowId);
       } catch (err) {
+        // [F1] Hapus lokal HANYA jika Firestore berhasil — hindari
+        // desinkronisasi where snapshot menghidupkan kembali alur terhapus.
         console.error('Failed to delete workflow from Firestore:', err);
+        setBannerMessage({
+          type: 'error',
+          text: 'Gagal menghapus dari Cloud Firestore. Alur kerja tidak dihapus agar data tetap konsisten.',
+        });
+        return;
       }
     }
     const nextWorkflows = workflows.filter((w) => w.id !== workflowId);
@@ -487,12 +562,13 @@ export default function App() {
     setBannerMessage(null);
     if (currentUser) setSyncStatus('syncing');
     try {
-      const resp = await fetch(`/api/workflows/${activeWorkflow.id}`, {
+      const resp = await apiFetch(`/api/workflows/${activeWorkflow.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(activeWorkflow),
       });
-      if (!resp.ok) throw new Error('Gagal menyimpan ke server.');
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error(data?.error || 'Gagal menyimpan ke server.');
 
       if (currentUser) {
         await saveWorkflowToFirestore(activeWorkflow, currentUser.uid);
@@ -515,42 +591,60 @@ export default function App() {
   };
 
   const handleToggle24x7 = async (workflowId: string, active: boolean) => {
+    const target = workflows.find((w) => w.id === workflowId);
+    if (!target) return;
+    const previousState = target.active24x7;
+
+    // Update optimis di UI.
     setWorkflows((prev) =>
       prev.map((w) => (w.id === workflowId ? { ...w, active24x7: active } : w)),
     );
     try {
-      const target = workflows.find((w) => w.id === workflowId);
-      if (target) {
-        await fetch('/api/workflows', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...target, active24x7: active }),
-        });
-        if (currentUser) {
-          await saveWorkflowToFirestore({ ...target, active24x7: active }, currentUser.uid);
-        }
-      }
-      await fetch(`/api/workflows/${workflowId}/toggle-24x7`, {
+      // [F3/L3] Satu endpoint toggle atomik (upsert + guard kuota di server),
+      // bukan tulis ganda POST /api/workflows + toggle.
+      const resp = await apiFetch(`/api/workflows/${workflowId}/toggle-24x7`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ active24x7: active }),
+        body: JSON.stringify({ active24x7: active, workflow: target }),
       });
-    } catch {
-      // keep optimistic UI if transient
+      if (!resp.ok) {
+        const data = (await resp.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(data?.error || 'Gagal mengubah status 24/7.');
+      }
+      if (currentUser) {
+        await saveWorkflowToFirestore({ ...target, active24x7: active }, currentUser.uid);
+      }
+    } catch (err) {
+      // [F3] Kembalikan state optimis & tampilkan alasan (kuota penuh, dsb.)
+      setWorkflows((prev) =>
+        prev.map((w) => (w.id === workflowId ? { ...w, active24x7: previousState } : w)),
+      );
+      setBannerMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal mengubah status 24/7.',
+      });
     }
   };
 
   const handleRunWorkflow = async (wfToRun: WorkflowDefinition = activeWorkflow) => {
+    // [L5] Validasi graf sebelum dieksekusi (siklus, URL kosong, dsb.)
+    const validation = validateWorkflowGraph(wfToRun.nodes, wfToRun.edges);
+    if (!validation.valid) {
+      setBannerMessage({
+        type: 'error',
+        text: `Alur tidak dapat dijalankan: ${validation.errors[0]}`,
+      });
+      return;
+    }
+
     setIsRunning(true);
     setBannerMessage(null);
-    const initialMap: Record<string, { status: NodeRunStatus }> = {};
-    for (const n of wfToRun.nodes) {
-      initialMap[n.id] = { status: 'running' };
-    }
-    setNodeStatuses(initialMap);
+    // [F4] Jangan menandai semua node "running" — gunakan pill global
+    // di kanvas; status per node diisi dari hasil eksekusi sungguhan.
+    setNodeStatuses({});
 
     try {
-      const resp = await fetch('/api/workflows/run', {
+      const resp = await apiFetch('/api/workflows/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow: wfToRun }),
@@ -634,6 +728,18 @@ export default function App() {
     }
   };
 
+  // [F6] Dipakai bersama oleh bilah Rakit AI dan respons copilot
+  // yang membawa workflow hasil perakitan.
+  const addAssembledWorkflow = (assembled: WorkflowDefinition) => {
+    setWorkflows((prev) => [assembled, ...prev]);
+    setActiveWorkflowId(assembled.id);
+    setSelectedNodeId(assembled.nodes[0]?.id ?? null);
+    setNodeStatuses({});
+    if (currentUser) {
+      void saveWorkflowToFirestore(assembled, currentUser.uid);
+    }
+  };
+
   const handleAssembleWithAi = async (e: React.FormEvent) => {
     e.preventDefault();
     const prompt = aiPrompt.trim();
@@ -648,7 +754,7 @@ export default function App() {
     setIsAssembling(true);
     setBannerMessage(null);
     try {
-      const resp = await fetch('/api/agent/assemble', {
+      const resp = await apiFetch('/api/agent/assemble', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt }),
@@ -658,14 +764,8 @@ export default function App() {
         throw new Error(data.error || 'Gagal merakit workflow otomatis.');
       }
       const assembled = data.workflow as WorkflowDefinition;
-      setWorkflows((prev) => [assembled, ...prev]);
-      setActiveWorkflowId(assembled.id);
-      setSelectedNodeId(assembled.nodes[0]?.id ?? null);
-      setNodeStatuses({});
+      addAssembledWorkflow(assembled);
       setAiPrompt('');
-      if (currentUser) {
-        void saveWorkflowToFirestore(assembled, currentUser.uid);
-      }
       setBannerMessage({
         type: 'info',
         text: `Agen AI berhasil merakit "${assembled.name}" (${assembled.nodes.length} node).`,
@@ -688,7 +788,7 @@ export default function App() {
   ) => {
     try {
       const headers = headersJson.trim() ? JSON.parse(headersJson) : {};
-      const resp = await fetch('/api/proxy-http', {
+      const resp = await apiFetch('/api/proxy-http', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ method, url, headers, body: bodyJson }),
@@ -701,6 +801,16 @@ export default function App() {
       };
     }
   };
+
+  // [F5] Guard runtime: jangan render studio bila daftar alur kosong
+  // (mis. localStorage korup) — semua handler mengasumsikan alur aktif ada.
+  if (!activeWorkflow) {
+    return (
+      <div className="h-screen w-full flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300">
+        <p className="text-sm">Memuat studio KinetikFlow…</p>
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen w-full flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
@@ -990,6 +1100,7 @@ export default function App() {
               selectedNodeId={selectedNodeId}
               selectedEdgeId={selectedEdgeId}
               nodeStatuses={nodeStatuses}
+              isExecuting={isRunning}
               onSelectNode={setSelectedNodeId}
               onSelectEdge={setSelectedEdgeId}
               onMoveNode={handleMoveNode}
@@ -1019,53 +1130,61 @@ export default function App() {
       )}
 
       {activeView === 'integrations' && (
-        <ApiCatalogView onAddConnectorToWorkflow={handleAddConnectorToWorkflow} />
+        <Suspense fallback={<ViewFallback />}>
+          <ApiCatalogView onAddConnectorToWorkflow={handleAddConnectorToWorkflow} />
+        </Suspense>
       )}
 
       {activeView === 'agents' && (
-        <Agents24x7View
-          workflows={workflows}
-          executions={executions}
-          onToggle24x7={(id, active) => void handleToggle24x7(id, active)}
-          onRunWorkflow={(wf) => {
-            setActiveWorkflowId(wf.id);
-            setActiveView('editor');
-            void handleRunWorkflow(wf);
-          }}
-          onOpenInEditor={(id) => {
-            setActiveWorkflowId(id);
-            setActiveView('editor');
-          }}
-        />
+        <Suspense fallback={<ViewFallback />}>
+          <Agents24x7View
+            workflows={workflows}
+            executions={executions}
+            onToggle24x7={(id, active) => void handleToggle24x7(id, active)}
+            onRunWorkflow={(wf) => {
+              setActiveWorkflowId(wf.id);
+              setActiveView('editor');
+              void handleRunWorkflow(wf);
+            }}
+            onOpenInEditor={(id) => {
+              setActiveWorkflowId(id);
+              setActiveView('editor');
+            }}
+          />
+        </Suspense>
       )}
 
       {activeView === 'history' && (
-        <ExecutionHistoryView
-          executions={executions}
-          onRefresh={() => void fetchExecutions()}
-        />
+        <Suspense fallback={<ViewFallback />}>
+          <ExecutionHistoryView
+            executions={executions}
+            onRefresh={() => void fetchExecutions()}
+          />
+        </Suspense>
       )}
 
       {activeView === 'drive' && (
-        <GoogleWorkspaceHub
-          workflows={workflows}
-          onImportWorkflow={(imported) => {
-            setWorkflows((prev) => {
-              const existingIdx = prev.findIndex((w) => w.id === imported.id);
-              if (existingIdx !== -1) {
-                const copy = [...prev];
-                copy[existingIdx] = imported;
-                return copy;
+        <Suspense fallback={<ViewFallback />}>
+          <GoogleWorkspaceHub
+            workflows={workflows}
+            onImportWorkflow={(imported) => {
+              setWorkflows((prev) => {
+                const existingIdx = prev.findIndex((w) => w.id === imported.id);
+                if (existingIdx !== -1) {
+                  const copy = [...prev];
+                  copy[existingIdx] = imported;
+                  return copy;
+                }
+                return [imported, ...prev];
+              });
+              if (currentUser) {
+                void saveWorkflowToFirestore(imported, currentUser.uid);
               }
-              return [imported, ...prev];
-            });
-            if (currentUser) {
-              void saveWorkflowToFirestore(imported, currentUser.uid);
-            }
-            setActiveWorkflowId(imported.id);
-            setActiveView('editor');
-          }}
-        />
+              setActiveWorkflowId(imported.id);
+              setActiveView('editor');
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Floating Copilot Launcher Button */}
@@ -1092,6 +1211,7 @@ export default function App() {
         onToggle24x7={(id, active) => void handleToggle24x7(id, active)}
         onAutoLayout={handleAutoLayout}
         onCreateWorkflow={handleCreateBlankWorkflow}
+        onAddWorkflow={addAssembledWorkflow}
         onOpenWorkspaceHub={() => setActiveView('drive')}
       />
     </div>

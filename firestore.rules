@@ -35,19 +35,30 @@ service cloud.firestore {
     match /workflows/{workflowId} {
       allow get: if isOwner(resource.data.userId);
       allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && isValidWorkflow(request.resource.data);
-      allow update: if isSignedIn() && resource.data.userId == request.auth.uid &&
+      // [Q6] Format ID dokumen diverifikasi + field id harus cocok dengan
+      // ID dokumen agar tidak ada dokumen dengan identitas ganda.
+      allow create: if isValidId(workflowId) &&
+        isSignedIn() &&
         isValidWorkflow(request.resource.data) &&
-        request.resource.data.userId == resource.data.userId;
-      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+        request.resource.data.id == workflowId;
+      allow update: if isValidId(workflowId) &&
+        isSignedIn() &&
+        resource.data.userId == request.auth.uid &&
+        isValidWorkflow(request.resource.data) &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.id == resource.data.id;
+      allow delete: if isValidId(workflowId) && isOwner(resource.data.userId);
     }
 
     match /executions/{executionId} {
       allow get: if isOwner(resource.data.userId);
       allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && isValidExecution(request.resource.data);
+      allow create: if isValidId(executionId) &&
+        isSignedIn() &&
+        isValidExecution(request.resource.data) &&
+        request.resource.data.id == executionId;
       allow update: if false;
-      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow delete: if isValidId(executionId) && isOwner(resource.data.userId);
     }
 
     match /test/connection {

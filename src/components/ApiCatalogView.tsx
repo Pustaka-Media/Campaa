@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowRight, Plus, Send } from 'lucide-react';
 import { API_CONNECTOR_CATALOG } from '../data/seedWorkflows';
+import { apiFetch } from '../lib/api';
 import type { ApiConnectorTemplate } from '../types/workflow';
 
 interface ApiCatalogViewProps {
@@ -62,7 +63,7 @@ export function ApiCatalogView({ onAddConnectorToWorkflow }: ApiCatalogViewProps
     }
 
     try {
-      const resp = await fetch('/api/proxy-http', {
+      const resp = await apiFetch('/api/proxy-http', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

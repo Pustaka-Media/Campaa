@@ -1,149 +1,61 @@
+/**
+ * KinetikFlow Studio — Express server
+ * ------------------------------------------------------------------
+ * File ini kini hanya menjadi perakit (wiring) route + Vite middleware.
+ * Logika dipisah ke modul:
+ *   server/security.ts   → scope sesi, rate limit, guard SSRF, headers
+ *   server/validate.ts   → validasi skema payload workflow
+ *   server/gemini.ts     → klien Gemini + retry
+ *   server/assembler.ts  → perakit workflow AI
+ *   server/store.ts      → store per-scope + scheduler 24/7
+ *   server/dag.ts        → mesin eksekusi workflow
+ *   server/demoData.ts   → seed demo per scope baru
+ */
 import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI, Type } from '@google/genai';
+import type { Request, Response } from 'express';
+import { Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
-import { SEED_WORKFLOWS } from './src/data/seedWorkflows';
-import type {
-  ExecutionRun,
-  NodeExecutionStep,
-  WorkflowDefinition,
-  WorkflowEdge,
-  WorkflowNode,
-} from './src/types/workflow';
+import type { ExecutionRun, WorkflowDefinition } from './src/types/workflow';
+
+import { assembleWorkflowFromPrompt } from './server/assembler';
+import { executeWorkflowDag } from './server/dag';
+import { createGeminiClient } from './server/gemini';
 import {
-  autoLayoutNodes,
-  evaluateCondition,
-  getTopologicalOrder,
-  resolveTemplateString,
-} from './src/utils/workflowEngine';
+  countGlobalActive,
+  countScopeActive,
+  countScopeWorkflows,
+  createScope,
+  readScopeFrom,
+  requireScope,
+  SCOPE_LIMITS,
+  startScheduler,
+} from './server/store';
+import {
+  guardedFetch,
+  rateLimit,
+  readBodyCapped,
+  resolveOutboundUrl,
+  securityHeaders,
+  type ScopeStore,
+} from './server/security';
+import {
+  sanitizeWorkflowPayload,
+  validateCustomPayload,
+  validateWorkflowPayload,
+} from './server/validate';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
+const SELF_BASE = `http://127.0.0.1:${PORT}`;
 
-function createGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
-      if (!isTransient || attempt === maxRetries) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
-    }
-  }
-  throw lastErr;
-}
-
-// In-memory runtime store initialized with realistic seed workflows
-const workflowsStore = new Map<string, WorkflowDefinition>();
-for (const wf of SEED_WORKFLOWS) {
-  workflowsStore.set(wf.id, structuredClone(wf));
-}
-
-const executionsStore: ExecutionRun[] = [
-  {
-    id: 'run-seed-1',
-    workflowId: 'wf-order-ai-24x7',
-    workflowName: 'Otomasi Pesanan & Agen AI 24/7',
-    startedAt: new Date(Date.now() - 120_000).toISOString(),
-    finishedAt: new Date(Date.now() - 118_740).toISOString(),
-    totalDurationMs: 1260,
-    status: 'success',
-    triggerSource: 'scheduler_24x7',
-    steps: [
-      {
-        nodeId: 'node-trigger-1',
-        nodeTitle: 'Webhook Pesanan Masuk',
-        category: 'trigger',
-        status: 'success',
-        durationMs: 12,
-        input: { source: 'scheduler_24x7' },
-        output: {
-          orderId: 'INV-2026-9041',
-          customer: 'PT Sinar Nusantara',
-          amount: 5400000,
-          channel: 'Marketplace API',
-        },
-        timestamp: new Date(Date.now() - 120_000).toISOString(),
-      },
-      {
-        nodeId: 'node-ai-2',
-        nodeTitle: 'Agen AI Klasifikasi',
-        category: 'ai_agent',
-        status: 'success',
-        durationMs: 890,
-        input: { orderId: 'INV-2026-9041', amount: 5400000 },
-        output: {
-          priority: 'tinggi',
-          riskScore: 14,
-          summary: 'Pesanan bernilai tinggi terverifikasi normal dari mitra langganan.',
-        },
-        timestamp: new Date(Date.now() - 119_100).toISOString(),
-      },
-      {
-        nodeId: 'node-cond-3',
-        nodeTitle: 'Filter Nilai Transaksi',
-        category: 'condition',
-        status: 'success',
-        durationMs: 4,
-        input: { amount: 5400000 },
-        output: { matched: true, branch: 'true' },
-        timestamp: new Date(Date.now() - 119_050).toISOString(),
-      },
-      {
-        nodeId: 'node-conn-4a',
-        nodeTitle: 'Notifikasi WhatsApp VIP',
-        category: 'connector',
-        status: 'success',
-        durationMs: 185,
-        input: { customer: 'PT Sinar Nusantara' },
-        output: { delivered: true, provider: 'WhatsApp Business API', ticketId: 'WA-7721' },
-        timestamp: new Date(Date.now() - 118_850).toISOString(),
-      },
-      {
-        nodeId: 'node-http-4b',
-        nodeTitle: 'Catat ke API ERP & Sheet',
-        category: 'http_api',
-        status: 'success',
-        durationMs: 169,
-        input: { orderId: 'INV-2026-9041' },
-        output: { status: 200, synced: true, recordId: 'CRM-9041' },
-        timestamp: new Date(Date.now() - 118_740).toISOString(),
-      },
-    ],
-  },
-];
-
-const lastScheduledRunAt = new Map<string, number>();
-
-function resolveTargetUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (trimmed.startsWith('/')) {
-    return `http://127.0.0.1:${PORT}${trimmed}`;
-  }
-  return trimmed;
+function getScope(req: Request): ScopeStore {
+  const scope = readScopeFrom(req);
+  if (!scope) throw new Error('Scope tidak ditemukan.');
+  return scope;
 }
 
 function safeParseJson(text: string | undefined, fallback: unknown = {}): unknown {
@@ -155,295 +67,59 @@ function safeParseJson(text: string | undefined, fallback: unknown = {}): unknow
   }
 }
 
-async function executeWorkflowDag(
-  workflow: WorkflowDefinition,
-  triggerSource: 'manual' | 'scheduler_24x7' | 'webhook',
-  customPayload?: Record<string, unknown>,
-): Promise<ExecutionRun> {
-  const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const startedAtMs = Date.now();
-  const startedAt = new Date(startedAtMs).toISOString();
-
-  const { order } = getTopologicalOrder(workflow.nodes, workflow.edges);
-  const nodeMap = new Map(workflow.nodes.map((n) => [n.id, n]));
-  const context: Record<string, unknown> = {
-    input: customPayload ?? {},
-    ai: {},
-    lastOutput: {},
-  };
-
-  const branchDecisions = new Map<string, boolean>();
-  const skippedNodeIds = new Set<string>();
-  const steps: NodeExecutionStep[] = [];
-  let runStatus: 'success' | 'error' = 'success';
-
-  const aiClient = createGeminiClient();
-
-  for (const nodeId of order) {
-    const node = nodeMap.get(nodeId);
-    if (!node) continue;
-
-    // Check if all incoming edges are skipped or blocked by condition branch
-    const incomingEdges = workflow.edges.filter((e) => e.target === nodeId);
-    if (incomingEdges.length > 0) {
-      const anyActiveEdge = incomingEdges.some((edge) => {
-        if (skippedNodeIds.has(edge.source)) return false;
-        const parentDecision = branchDecisions.get(edge.source);
-        if (parentDecision !== undefined && edge.sourcePort && edge.sourcePort !== 'default') {
-          if (edge.sourcePort === 'true') return parentDecision === true;
-          if (edge.sourcePort === 'false') return parentDecision === false;
-        }
-        return true;
-      });
-      if (!anyActiveEdge) {
-        skippedNodeIds.add(nodeId);
-        steps.push({
-          nodeId: node.id,
-          nodeTitle: node.title,
-          category: node.category,
-          status: 'skipped',
-          durationMs: 0,
-          input: null,
-          output: { reason: 'Cabang kondisi tidak terpenuhi' },
-          timestamp: new Date().toISOString(),
-        });
-        continue;
-      }
-    }
-
-    const stepStart = Date.now();
-    try {
-      let stepInput: unknown = context.lastOutput;
-      let stepOutput: unknown = {};
-
-      if (node.category === 'trigger') {
-        const parsedSample = safeParseJson(node.config.samplePayload, {
-          triggeredAt: new Date().toISOString(),
-          source: triggerSource,
-        });
-        const payload =
-          customPayload && Object.keys(customPayload).length > 0
-            ? customPayload
-            : parsedSample;
-        stepInput = { triggerKind: node.config.triggerKind ?? 'manual', triggerSource };
-        stepOutput = payload;
-        context.input = payload;
-        context.lastOutput = payload;
-      } else if (node.category === 'ai_agent') {
-        const promptRaw =
-          node.config.userPromptTemplate || 'Analisis data berikut: {{input}}';
-        const resolvedPrompt = resolveTemplateString(promptRaw, {
-          ...context,
-          input: JSON.stringify(context.input, null, 2),
-          lastOutput: JSON.stringify(context.lastOutput, null, 2),
-        });
-        stepInput = {
-          model: node.config.model || 'gemini-4-hydrogen',
-          prompt: resolvedPrompt,
-        };
-
-        if (!aiClient) {
-          throw new Error(
-            'GEMINI_API_KEY belum tersedia di server. Periksa panel Settings > Secrets.',
-          );
-        }
-
-        const aiResp = await withGeminiRetry(() =>
-          aiClient.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: resolvedPrompt,
-            config: {
-              systemInstruction:
-                node.config.systemPrompt ||
-                'Anda adalah agen AI otomatisasi. Kembalikan JSON valid berbahasa Indonesia.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  priority: { type: Type.STRING },
-                  riskScore: { type: Type.NUMBER },
-                  summary: { type: Type.STRING },
-                  recommendedAction: { type: Type.STRING },
-                },
-              },
-            },
-          }),
-        );
-
-        const parsedAi = safeParseJson(aiResp.text, {
-          priority: 'normal',
-          riskScore: 10,
-          summary: aiResp.text || 'Analisis selesai.',
-          recommendedAction: 'Lanjutkan alur kerja.',
-        });
-        stepOutput = parsedAi;
-        context.ai = parsedAi;
-        context.lastOutput = parsedAi;
-      } else if (node.category === 'condition') {
-        const expr = node.config.conditionExpression || 'true';
-        const matched = evaluateCondition(expr, context);
-        branchDecisions.set(node.id, matched);
-        stepInput = { expression: expr, input: context.input, ai: context.ai };
-        stepOutput = { matched, branch: matched ? 'true' : 'false' };
-      } else if (node.category === 'transform') {
-        const templateText = node.config.transformMappingJson || '{}';
-        const interpolated = resolveTemplateString(templateText, context);
-        const mapped = safeParseJson(interpolated, { raw: interpolated });
-        stepInput = context.lastOutput;
-        stepOutput = mapped;
-        context.lastOutput = mapped;
-      } else if (node.category === 'http_api' || node.category === 'connector') {
-        const rawUrl =
-          node.category === 'connector'
-            ? node.config.targetEndpoint || '/api/sandbox/crm-webhook'
-            : node.config.url || '';
-        if (!rawUrl.trim()) {
-          throw new Error(`Endpoint URL pada node "${node.title}" masih kosong.`);
-        }
-        const resolvedUrl = resolveTargetUrl(resolveTemplateString(rawUrl, context));
-        const method =
-          node.category === 'connector' ? 'POST' : (node.config.method ?? 'POST');
-
-        const parsedHeaders = safeParseJson(node.config.headersJson, {}) as Record<
-          string,
-          string
-        >;
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          ...parsedHeaders,
-        };
-
-        let bodyPayload: string | undefined;
-        if (method !== 'GET') {
-          if (node.category === 'connector') {
-            const msg = resolveTemplateString(
-              node.config.messageTemplate || 'Pesan otomatis KinetikFlow',
-              context,
-            );
-            bodyPayload = JSON.stringify({
-              service: node.config.serviceName || 'App Connector',
-              action: node.config.actionName || 'Send Event',
-              message: msg,
-              context: context.ai,
-            });
-          } else {
-            const rawBody = node.config.bodyJson || '{}';
-            bodyPayload = resolveTemplateString(rawBody, context);
-          }
-        }
-
-        stepInput = {
-          method,
-          url: resolvedUrl,
-          body: bodyPayload ? safeParseJson(bodyPayload, bodyPayload) : undefined,
-        };
-
-        const fetchResp = await fetch(resolvedUrl, {
-          method,
-          headers,
-          body: method === 'GET' ? undefined : bodyPayload,
-        });
-        const respText = await fetchResp.text();
-        const respData = safeParseJson(respText, respText);
-
-        if (!fetchResp.ok) {
-          throw new Error(`HTTP ${fetchResp.status}: ${respText.slice(0, 180)}`);
-        }
-
-        stepOutput = {
-          status: fetchResp.status,
-          data: respData,
-        };
-        context.lastOutput = respData;
-      }
-
-      context[node.id] = stepOutput;
-
-      steps.push({
-        nodeId: node.id,
-        nodeTitle: node.title,
-        category: node.category,
-        status: 'success',
-        durationMs: Math.max(1, Date.now() - stepStart),
-        input: stepInput,
-        output: stepOutput,
-        timestamp: new Date().toISOString(),
-      });
-    } catch (err) {
-      runStatus = 'error';
-      const message = err instanceof Error ? err.message : String(err);
-      steps.push({
-        nodeId: node.id,
-        nodeTitle: node.title,
-        category: node.category,
-        status: 'error',
-        durationMs: Math.max(1, Date.now() - stepStart),
-        input: context.lastOutput,
-        output: null,
-        error: message,
-        timestamp: new Date().toISOString(),
-      });
-    }
-  }
-
-  const finishedAtMs = Date.now();
-  const execution: ExecutionRun = {
-    id: runId,
-    workflowId: workflow.id,
-    workflowName: workflow.name,
-    startedAt,
-    finishedAt: new Date(finishedAtMs).toISOString(),
-    totalDurationMs: Math.max(1, finishedAtMs - startedAtMs),
-    status: runStatus,
-    triggerSource,
-    steps,
-  };
-
-  executionsStore.unshift(execution);
-  if (executionsStore.length > 50) {
-    executionsStore.length = 50;
-  }
-
-  return execution;
-}
-
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
+  app.use(securityHeaders);
+  // Rate limiter global per IP (semua /api/*).
+  app.use('/api', rateLimit({ windowMs: 60_000, max: 600, key: 'global' }));
 
-  // Built-in Live Sandbox APIs for real-time testing
-  app.get('/api/health', (_req, res) => {
+  /* ================= Endpoint publik (tanpa scope) ================= */
+
+  app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
-      active24x7Count: Array.from(workflowsStore.values()).filter((w) => w.active24x7).length,
+      active24x7Count: countGlobalActive(),
       timestamp: new Date().toISOString(),
     });
   });
 
-  app.get('/api/sandbox/orders', (_req, res) => {
+  // Issuance sesi/scope per klien — dipanggil sekali oleh frontend. [K1]
+  app.post(
+    '/api/session',
+    rateLimit({ windowMs: 60_000, max: 10, key: 'session' }),
+    (_req: Request, res: Response) => {
+      const scope = createScope();
+      res.json({ scopeToken: scope.scopeToken });
+    },
+  );
+
+  // Sandbox API internal untuk pengujian workflow (dipakai self-call DAG).
+  app.get('/api/sandbox/orders', (_req: Request, res: Response) => {
     res.json({
       orderId: `INV-2026-${Math.floor(1000 + Math.random() * 8999)}`,
       customer: 'PT Bintang Timur Sejahtera',
-      amount: 4250000,
+      amount: 4_250_000,
       paymentMethod: 'Virtual Account BCA',
       channel: 'B2B Portal API',
       receivedAt: new Date().toISOString(),
     });
   });
 
-  app.get('/api/sandbox/market-feed', (_req, res) => {
+  app.get('/api/sandbox/market-feed', (_req: Request, res: Response) => {
     res.json({
       feedTime: new Date().toISOString(),
       region: 'Indonesia',
       items: [
-        { sku: 'CLOUD-GPU-A10', priceIdr: 18500, deltaPct: -2.4 },
-        { sku: 'API-RELAY-PRO', priceIdr: 450000, deltaPct: 0.8 },
-        { sku: 'WA-GATEWAY-10K', priceIdr: 295000, deltaPct: -1.1 },
+        { sku: 'CLOUD-GPU-A10', priceIdr: 18_500, deltaPct: -2.4 },
+        { sku: 'API-RELAY-PRO', priceIdr: 450_000, deltaPct: 0.8 },
+        { sku: 'WA-GATEWAY-10K', priceIdr: 295_000, deltaPct: -1.1 },
       ],
     });
   });
 
-  app.post('/api/sandbox/crm-webhook', (req, res) => {
+  app.post('/api/sandbox/crm-webhook', (req: Request, res: Response) => {
     res.json({
       accepted: true,
       transactionId: `CRM-${Date.now().toString().slice(-6)}`,
@@ -452,57 +128,111 @@ async function startServer() {
     });
   });
 
-  // Workflows CRUD
-  app.get('/api/workflows', (_req, res) => {
-    res.json({ workflows: Array.from(workflowsStore.values()) });
+  /* ============ Endpoint ter-scope (butuh X-KF-Scope valid) ============ */
+
+  app.use(['/api/workflows', '/api/executions', '/api/agent', '/api/proxy-http'], requireScope);
+
+  // ---- Workflows CRUD (per scope) ----
+
+  app.get('/api/workflows', (req: Request, res: Response) => {
+    res.json({ workflows: Array.from(getScope(req).workflows.values()) });
   });
 
-  app.post('/api/workflows', (req, res) => {
-    const wf = req.body as WorkflowDefinition;
-    if (!wf || !wf.id || !wf.name) {
-      res.status(400).json({ error: 'Data workflow tidak lengkap.' });
+  app.post('/api/workflows', (req: Request, res: Response) => {
+    const scope = getScope(req);
+    const validation = validateWorkflowPayload(req.body);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
       return;
     }
-    const updated: WorkflowDefinition = {
-      ...wf,
-      updatedAt: new Date().toISOString(),
-    };
-    workflowsStore.set(updated.id, updated);
-    res.json({ workflow: updated });
+    if (countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+      res.status(409).json({
+        error: `Batas ${SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE} workflow per sesi tercapai. Hapus beberapa alur terlebih dahulu.`,
+      });
+      return;
+    }
+    const workflow = sanitizeWorkflowPayload(req.body);
+    // Aktivasi 24/7 hanya lewat endpoint toggle (dengan guard kuota). [K3]
+    workflow.active24x7 = false;
+    workflow.updatedAt = new Date().toISOString();
+    scope.workflows.set(workflow.id, workflow);
+    res.json({ workflow });
   });
 
-  app.put('/api/workflows/:id', (req, res) => {
+  app.put('/api/workflows/:id', (req: Request, res: Response) => {
+    const scope = getScope(req);
     const id = req.params.id;
-    const wf = req.body as WorkflowDefinition;
-    if (!wf) {
-      res.status(400).json({ error: 'Payload workflow kosong.' });
+    const validation = validateWorkflowPayload(
+      req.body && typeof req.body === 'object' ? { ...req.body, id } : req.body,
+    );
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
       return;
     }
-    const updated: WorkflowDefinition = {
-      ...wf,
-      id,
-      updatedAt: new Date().toISOString(),
-    };
-    workflowsStore.set(id, updated);
-    res.json({ workflow: updated });
+    const existing = scope.workflows.get(id);
+    const workflow = sanitizeWorkflowPayload({ ...req.body, id });
+    // Flag 24/7 dipertahankan dari store — tidak bisa diubah lewat PUT.
+    workflow.active24x7 = existing?.active24x7 ?? false;
+    workflow.scheduleIntervalSec = existing?.scheduleIntervalSec ?? workflow.scheduleIntervalSec;
+    workflow.updatedAt = new Date().toISOString();
+    scope.workflows.set(id, workflow);
+    res.json({ workflow });
   });
 
-  app.delete('/api/workflows/:id', (req, res) => {
-    const deleted = workflowsStore.delete(req.params.id);
+  app.delete('/api/workflows/:id', (req: Request, res: Response) => {
+    const scope = getScope(req);
+    const deleted = scope.workflows.delete(req.params.id);
     res.json({ deleted });
   });
 
-  app.post('/api/workflows/:id/toggle-24x7', (req, res) => {
+  // Toggle 24/7 dengan guard kuota (per scope & global) + interval minimum. [K3]
+  app.post('/api/workflows/:id/toggle-24x7', (req: Request, res: Response) => {
+    const scope = getScope(req);
     const id = req.params.id;
-    const existing = workflowsStore.get(id);
+
+    // Opsional: sertakan body.workflow untuk upsert dulu (sumber state editor).
+    if (req.body?.workflow) {
+      const validation = validateWorkflowPayload(req.body.workflow);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+      if (!scope.workflows.has(id) && countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+        res.status(409).json({ error: 'Batas jumlah workflow per sesi tercapai.' });
+        return;
+      }
+      if (!scope.workflows.has(id)) {
+        // Upsert selalu dalam keadaan non-aktif — aktivasi hanya terjadi
+        // di bawah guard kuota pada blok di bawah (anti bypass). [K3]
+        const fresh = sanitizeWorkflowPayload({ ...req.body.workflow, id });
+        fresh.active24x7 = false;
+        scope.workflows.set(id, fresh);
+      }
+    }
+
+    const existing = scope.workflows.get(id);
     if (!existing) {
       res.status(404).json({ error: 'Workflow tidak ditemukan.' });
       return;
     }
     const active24x7 =
-      typeof req.body?.active24x7 === 'boolean'
-        ? req.body.active24x7
-        : !existing.active24x7;
+      typeof req.body?.active24x7 === 'boolean' ? req.body.active24x7 : !existing.active24x7;
+
+    if (active24x7 && !existing.active24x7) {
+      if (countScopeActive(scope) >= SCOPE_LIMITS.MAX_ACTIVE_24X7_PER_SCOPE) {
+        res.status(409).json({
+          error: `Batas ${SCOPE_LIMITS.MAX_ACTIVE_24X7_PER_SCOPE} agen 24/7 aktif per sesi tercapai.`,
+        });
+        return;
+      }
+      if (countGlobalActive() >= SCOPE_LIMITS.MAX_ACTIVE_24X7_GLOBAL) {
+        res.status(409).json({
+          error: 'Kapasitas agen 24/7 server sedang penuh. Coba lagi beberapa saat.',
+        });
+        return;
+      }
+    }
+
     const intervalSec =
       typeof req.body?.scheduleIntervalSec === 'number' && req.body.scheduleIntervalSec >= 10
         ? req.body.scheduleIntervalSec
@@ -514,38 +244,76 @@ async function startServer() {
       scheduleIntervalSec: intervalSec,
       updatedAt: new Date().toISOString(),
     };
-    workflowsStore.set(id, updated);
+    scope.workflows.set(id, updated);
     if (active24x7) {
-      lastScheduledRunAt.set(id, Date.now());
+      scope.lastScheduledRunAt.set(id, Date.now());
+    } else {
+      scope.lastScheduledRunAt.delete(id);
+      scope.runningWorkflows.delete(id);
     }
     res.json({ workflow: updated });
   });
 
-  // Execute a workflow DAG immediately
-  app.post('/api/workflows/run', async (req, res) => {
-    try {
-      const wf = req.body?.workflow as WorkflowDefinition | undefined;
-      const customPayload = req.body?.payload as Record<string, unknown> | undefined;
-      if (!wf || !Array.isArray(wf.nodes)) {
-        res.status(400).json({ error: 'Workflow tidak valid untuk dijalankan.' });
-        return;
+  // Eksekusi workflow seketika (manual run).
+  app.post(
+    '/api/workflows/run',
+    rateLimit({ windowMs: 60_000, max: 20, key: 'run' }),
+    async (req: Request, res: Response) => {
+      const scope = getScope(req);
+      try {
+        const wf = req.body?.workflow;
+        const validation = validateWorkflowPayload(wf);
+        if (!validation.ok) {
+          res.status(400).json({ error: validation.error });
+          return;
+        }
+        const payloadValidation = validateCustomPayload(req.body?.payload);
+        if (!payloadValidation.ok) {
+          res.status(400).json({ error: payloadValidation.error });
+          return;
+        }
+
+        const workflow = sanitizeWorkflowPayload(wf);
+        const existing = scope.workflows.get(workflow.id);
+        // Run tidak boleh mengaktifkan/menonaktifkan 24/7 — pertahankan flag store.
+        workflow.active24x7 = existing?.active24x7 ?? false;
+        workflow.scheduleIntervalSec =
+          existing?.scheduleIntervalSec ?? workflow.scheduleIntervalSec;
+
+        if (!scope.workflows.has(workflow.id)) {
+          if (countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+            res.status(409).json({ error: 'Batas jumlah workflow per sesi tercapai.' });
+            return;
+          }
+        }
+        scope.workflows.set(workflow.id, workflow);
+
+        const execution = await executeWorkflowDag(
+          scope,
+          workflow,
+          'manual',
+          req.body?.payload as Record<string, unknown> | undefined,
+          { selfBase: SELF_BASE, aiClient: createGeminiClient() },
+        );
+        res.json({ execution });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal menjalankan workflow.';
+        res.status(500).json({ error: msg });
       }
-      workflowsStore.set(wf.id, wf);
-      const execution = await executeWorkflowDag(wf, 'manual', customPayload);
-      res.json({ execution });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menjalankan workflow.';
-      res.status(500).json({ error: msg });
-    }
+    },
+  );
+
+  // Riwayat eksekusi (per scope).
+  app.get('/api/executions', (req: Request, res: Response) => {
+    res.json({ executions: getScope(req).executions });
   });
 
-  // Execution history
-  app.get('/api/executions', (_req, res) => {
-    res.json({ executions: executionsStore });
-  });
+  /* ================= AI endpoints ================= */
 
-  // Autonomous AI Workflow Assembler powered by @google/genai
-  app.post('/api/agent/assemble', async (req, res) => {
+  const assembleLimiter = rateLimit({ windowMs: 60_000, max: 6, key: 'agent' });
+
+  app.post('/api/agent/assemble', assembleLimiter, async (req: Request, res: Response) => {
+    const scope = getScope(req);
     const prompt = String(req.body?.prompt || '').trim();
     if (!prompt) {
       res.status(400).json({ error: 'Deskripsikan alur kerja yang ingin dirakit.' });
@@ -562,174 +330,31 @@ async function startServer() {
     }
 
     try {
-      const systemInstruction = `Anda adalah arsitek otomatisasi alur kerja tingkat enterprise (seperti n8n).
-Tugas Anda: Rakit workflow visual mandiri yang terdiri dari 3 hingga 6 node berurutan/bercabang berdasarkan instruksi pengguna dalam Bahasa Indonesia.
-Gunakan kategori node yang valid: "trigger", "ai_agent", "condition", "transform", "http_api", "connector".
-Untuk node "http_api" atau "connector" yang bisa diuji langsung, arahkan URL default ke "/api/sandbox/market-feed" (GET) atau "/api/sandbox/crm-webhook" (POST) agar langsung berfungsi saat diuji.
-Pastikan setiap edge menghubungkan source dan target ID node yang ada dalam daftar nodes, tanpa siklus melingkar.`;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Rakit workflow visual lengkap untuk kebutuhan berikut: "${prompt}"`,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              description: { type: Type.STRING },
-              scheduleIntervalSec: { type: Type.INTEGER },
-              nodes: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    type: { type: Type.STRING },
-                    title: { type: Type.STRING },
-                    subtitle: { type: Type.STRING },
-                    category: { type: Type.STRING },
-                    method: { type: Type.STRING },
-                    url: { type: Type.STRING },
-                    systemPrompt: { type: Type.STRING },
-                    conditionExpression: { type: Type.STRING },
-                    serviceName: { type: Type.STRING },
-                    messageTemplate: { type: Type.STRING },
-                  },
-                },
-              },
-              edges: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    source: { type: Type.STRING },
-                    target: { type: Type.STRING },
-                    sourcePort: { type: Type.STRING },
-                    label: { type: Type.STRING },
-                  },
-                },
-              },
-            },
-          },
-        },
-      });
-
-      const parsed = safeParseJson(response.text, null) as {
-        name?: string;
-        description?: string;
-        scheduleIntervalSec?: number;
-        nodes?: Array<Record<string, string>>;
-        edges?: Array<Record<string, string>>;
-      } | null;
-
-      if (!parsed || !Array.isArray(parsed.nodes) || parsed.nodes.length === 0) {
-        res.status(502).json({
-          error: 'Respon Agen AI belum membentuk struktur workflow yang lengkap. Silakan coba lagi.',
-        });
+      const assembled = await assembleWorkflowFromPrompt(ai, prompt);
+      if (countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+        res.status(409).json({ error: 'Batas jumlah workflow per sesi tercapai.' });
         return;
       }
-
-      const validCategories = new Set([
-        'trigger',
-        'ai_agent',
-        'http_api',
-        'condition',
-        'transform',
-        'connector',
-      ]);
-
-      const rawNodes: WorkflowNode[] = parsed.nodes.map((n, index) => {
-        const category = validCategories.has(n.category)
-          ? (n.category as WorkflowNode['category'])
-          : index === 0
-            ? 'trigger'
-            : 'http_api';
-
-        return {
-          id: n.id || `ai-node-${index + 1}`,
-          type: n.type || category,
-          title: n.title || `Langkah ${index + 1}`,
-          subtitle: n.subtitle || category,
-          category,
-          x: 80 + index * 300,
-          y: 220,
-          config: {
-            triggerKind: category === 'trigger' ? 'webhook' : undefined,
-            webhookPath: '/api/sandbox/orders',
-            samplePayload: JSON.stringify(
-              {
-                source: 'AI Assembled Trigger',
-                amount: 4500000,
-                customer: 'Mitra Bisnis',
-                timestamp: new Date().toISOString(),
-              },
-              null,
-              2,
-            ),
-            model: 'gemini-4-hydrogen',
-            systemPrompt:
-              n.systemPrompt ||
-              'Analisis data masuk dan kembalikan ringkasan JSON dalam bahasa Indonesia.',
-            userPromptTemplate: 'Proses data berikut:\n{{input}}',
-            method: (n.method as 'GET' | 'POST') || 'POST',
-            url: n.url || '/api/sandbox/crm-webhook',
-            headersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
-            bodyJson: JSON.stringify(
-              { summary: '{{ai.summary}}', priority: '{{ai.priority}}' },
-              null,
-              2,
-            ),
-            conditionExpression: n.conditionExpression || 'input.amount > 1000000',
-            serviceName: n.serviceName || 'WhatsApp Business API',
-            actionName: 'Kirim Notifikasi',
-            targetEndpoint: '/api/sandbox/crm-webhook',
-            messageTemplate: n.messageTemplate || 'Hasil Agen AI: {{ai.summary}}',
-          },
-        };
-      });
-
-      const nodeIds = new Set(rawNodes.map((n) => n.id));
-      const rawEdges: WorkflowEdge[] = (parsed.edges || [])
-        .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target) && e.source !== e.target)
-        .map((e, i) => ({
-          id: `ai-edge-${i + 1}`,
-          source: e.source,
-          target: e.target,
-          sourcePort:
-            e.sourcePort === 'true' || e.sourcePort === 'false' ? e.sourcePort : 'default',
-          label: e.label || undefined,
-        }));
-
-      const laidOutNodes = autoLayoutNodes(rawNodes, rawEdges);
-      const assembled: WorkflowDefinition = {
-        id: `wf-${Date.now()}`,
-        name: parsed.name || 'Workflow Rakitan AI',
-        description: parsed.description || prompt,
-        active24x7: false,
-        scheduleIntervalSec: Number(parsed.scheduleIntervalSec) || 60,
-        triggerType: 'webhook',
-        updatedAt: new Date().toISOString(),
-        nodes: laidOutNodes,
-        edges: rawEdges,
-      };
-
-      workflowsStore.set(assembled.id, assembled);
+      assembled.active24x7 = false;
+      scope.workflows.set(assembled.id, assembled);
       res.json({ workflow: assembled });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal merakit workflow dengan AI.';
-      res.status(500).json({ error: msg });
+      res.status(502).json({ error: msg });
     }
   });
 
-  // Interactive AI Workflow Assistant Copilot
-  app.post('/api/agent/assistant', async (req, res) => {
+  // Copilot interaktif. Bila actionType=create_workflow dan kunci AI ada,
+  // workflow hasil perakitan ikut dikembalikan di field `workflow`. [F6]
+  app.post('/api/agent/assistant', assembleLimiter, async (req: Request, res: Response) => {
+    const scope = getScope(req);
     const prompt = String(req.body?.prompt || '').trim();
     const history = Array.isArray(req.body?.history) ? req.body.history : [];
     const activeWorkflow = req.body?.activeWorkflow as WorkflowDefinition | undefined;
     const allWorkflows = Array.isArray(req.body?.allWorkflows) ? req.body.allWorkflows : [];
-    const recentExecutions = Array.isArray(req.body?.recentExecutions) ? req.body.recentExecutions : [];
+    const recentExecutions = Array.isArray(req.body?.recentExecutions)
+      ? (req.body.recentExecutions as ExecutionRun[])
+      : [];
 
     if (!prompt) {
       res.status(400).json({ error: 'Pertanyaan atau perintah wajib diisi.' });
@@ -765,12 +390,15 @@ Pastikan setiap edge menghubungkan source dan target ID node yang ada dalam daft
           })`
         : 'Tidak ada alur kerja yang aktif.';
 
-      const workflowsList = allWorkflows
-        .map((w: any) => `"${w.name}" (${w.nodes?.length || 0} node, 24/7: ${w.active24x7 ? 'Ya' : 'Tidak'})`)
+      const workflowsList = (allWorkflows as WorkflowDefinition[])
+        .map(
+          (w) =>
+            `"${w.name}" (${w.nodes?.length || 0} node, 24/7: ${w.active24x7 ? 'Ya' : 'Tidak'})`,
+        )
         .join(', ');
       const executionsSummary = recentExecutions
         .slice(0, 3)
-        .map((e: any) => `${e.workflowName} (${e.status}, ${e.totalDurationMs}ms)`)
+        .map((e) => `${e.workflowName} (${e.status}, ${e.totalDurationMs}ms)`)
         .join('; ');
 
       const systemInstruction = `Anda adalah "KinetikFlow Copilot" — Asisten AI tingkat enterprise yang bertugas mengelola, mengaudit, dan mengoperasikan visual workflow studio dan Agen AI 24/7.
@@ -794,9 +422,11 @@ Format Output WAJIB JSON:
   "actionType": "none" | "run_workflow" | "auto_layout" | "toggle_24x7" | "create_workflow" | "create_doc"
 }`;
 
-      const contents = [];
+      const contents: string[] = [];
       for (const h of history.slice(-6)) {
-        contents.push(`${h.role === 'user' ? 'Pengguna' : 'Asisten'}: ${h.text}`);
+        const role = (h as { role?: string }).role === 'user' ? 'Pengguna' : 'Asisten';
+        const text = String((h as { text?: string }).text ?? '');
+        contents.push(`${role}: ${text}`);
       }
       contents.push(`Pengguna: ${prompt}`);
 
@@ -828,10 +458,28 @@ Format Output WAJIB JSON:
         parsed = { reply: rawText, actionType: 'none' };
       }
 
-      res.json({
+      const actionType = parsed.actionType || 'none';
+      const result: { reply: string; actionType: string; workflow?: WorkflowDefinition } = {
         reply: parsed.reply || 'Tugas alur kerja dipahami.',
-        actionType: parsed.actionType || 'none',
-      });
+        actionType,
+      };
+
+      // [F6] Saat diminta membuat alur baru, rakit workflow AI nyata.
+      if (actionType === 'create_workflow') {
+        try {
+          const assembled = await assembleWorkflowFromPrompt(ai, prompt);
+          if (countScopeWorkflows(scope) < SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+            assembled.active24x7 = false;
+            scope.workflows.set(assembled.id, assembled);
+            result.workflow = assembled;
+            result.reply = `${result.reply}\n\nWorkflow "${assembled.name}" (${assembled.nodes.length} node) telah dirakit dan ditambahkan ke studio Anda.`;
+          }
+        } catch (assembleErr) {
+          console.warn('[assistant] Perakitan workflow gagal:', assembleErr);
+        }
+      }
+
+      res.json(result);
     } catch (err) {
       console.warn('Gemini API call failed, activating resilient Copilot fallback:', err);
       const lower = prompt.toLowerCase();
@@ -849,7 +497,8 @@ Format Output WAJIB JSON:
         reply = `Mengubah status otomatisasi 24/7 untuk alur "${activeWorkflow?.name || 'Alur Aktif'}".`;
       } else if (lower.includes('buat') || lower.includes('bikin') || lower.includes('tambah alur')) {
         actionType = 'create_workflow';
-        reply = 'Menyiapkan alur kerja visual baru di studio untuk Anda.';
+        reply =
+          'Menyiapkan alur kerja visual baru di studio untuk Anda. (Mode fallback tanpa kunci AI: alur kosong dibuat — gunakan "Rakit Workflow AI" untuk perakitan penuh.)';
       } else if (lower.includes('analisis') || lower.includes('periksa') || lower.includes('audit') || lower.includes('kesehatan')) {
         const nodeCount = activeWorkflow?.nodes?.length || 0;
         const edgeCount = activeWorkflow?.edges?.length || 0;
@@ -862,74 +511,86 @@ Format Output WAJIB JSON:
     }
   });
 
-  // Live HTTP API Tester Proxy
-  app.post('/api/proxy-http', async (req, res) => {
-    const method = String(req.body?.method || 'GET').toUpperCase();
-    const rawUrl = String(req.body?.url || '').trim();
-    const headersObj =
-      req.body?.headers && typeof req.body.headers === 'object' ? req.body.headers : {};
-    const bodyText = typeof req.body?.body === 'string' ? req.body.body : '';
+  /* ================= Live HTTP API Tester Proxy ================= */
 
-    if (!rawUrl) {
-      res.status(400).json({ error: 'URL endpoint wajib diisi.' });
-      return;
-    }
+  app.post(
+    '/api/proxy-http',
+    rateLimit({ windowMs: 60_000, max: 30, key: 'proxy' }),
+    async (req: Request, res: Response) => {
+      const method = String(req.body?.method || 'GET').toUpperCase();
+      const rawUrl = String(req.body?.url || '').trim();
+      const headersObj =
+        req.body?.headers && typeof req.body.headers === 'object' ? req.body.headers : {};
+      const bodyText = typeof req.body?.body === 'string' ? req.body.body : '';
 
-    const targetUrl = resolveTargetUrl(rawUrl);
-    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
-      res.status(400).json({ error: 'URL harus diawali http://, https://, atau /api/.' });
-      return;
-    }
-
-    const startMs = Date.now();
-    try {
-      const response = await fetch(targetUrl, {
-        method,
-        headers: headersObj,
-        body: method === 'GET' || method === 'HEAD' || !bodyText.trim() ? undefined : bodyText,
-      });
-      const latencyMs = Math.max(1, Date.now() - startMs);
-      const rawResponse = await response.text();
-      const parsedBody = safeParseJson(rawResponse, rawResponse);
-
-      const responseHeaders: Record<string, string> = {};
-      response.headers.forEach((value, key) => {
-        responseHeaders[key] = value;
-      });
-
-      res.json({
-        ok: response.ok,
-        status: response.status,
-        statusText: response.statusText,
-        latencyMs,
-        headers: responseHeaders,
-        body: parsedBody,
-      });
-    } catch (err) {
-      const latencyMs = Math.max(1, Date.now() - startMs);
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Gagal menghubungi endpoint target.',
-        latencyMs,
-      });
-    }
-  });
-
-  // 24/7 Autonomous Scheduler Tick (checks every 10s)
-  setInterval(() => {
-    const now = Date.now();
-    for (const wf of workflowsStore.values()) {
-      if (!wf.active24x7) continue;
-      const intervalMs = Math.max(10, wf.scheduleIntervalSec || 45) * 1000;
-      const lastRun = lastScheduledRunAt.get(wf.id) ?? 0;
-      if (now - lastRun >= intervalMs) {
-        lastScheduledRunAt.set(wf.id, now);
-        // Run background autonomous check cleanly (without failing if no key for AI node)
-        void executeWorkflowDag(wf, 'scheduler_24x7');
+      if (!rawUrl) {
+        res.status(400).json({ error: 'URL endpoint wajib diisi.' });
+        return;
       }
-    }
-  }, 10_000);
 
-  // Vite dev middleware or static dist serving
+      // [K2] Guard SSRF: path relatif hanya sandbox internal; URL absolut
+      // wajib resolve ke alamat publik.
+      let targetUrl: string;
+      try {
+        targetUrl = await resolveOutboundUrl(rawUrl, SELF_BASE);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'URL tidak diizinkan.',
+        });
+        return;
+      }
+
+      const startMs = Date.now();
+      try {
+        const isSelf = targetUrl.startsWith(SELF_BASE);
+        const response = await guardedFetch(
+          targetUrl,
+          {
+            method,
+            headers: headersObj,
+            body: method === 'GET' || method === 'HEAD' || !bodyText.trim() ? undefined : bodyText,
+          },
+          { timeoutMs: 20_000, trustedSelf: isSelf },
+        );
+        const latencyMs = Math.max(1, Date.now() - startMs);
+        const rawResponse = await readBodyCapped(response);
+        const parsedBody = safeParseJson(rawResponse, rawResponse);
+
+        const responseHeaders: Record<string, string> = {};
+        response.headers.forEach((value, key) => {
+          if (key.toLowerCase() === 'set-cookie') return; // jangan teruskan cookie internal
+          responseHeaders[key] = value;
+        });
+
+        res.json({
+          ok: response.ok,
+          status: response.status,
+          statusText: response.statusText,
+          latencyMs,
+          headers: responseHeaders,
+          body: parsedBody,
+        });
+      } catch (err) {
+        const latencyMs = Math.max(1, Date.now() - startMs);
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Gagal menghubungi endpoint target.',
+          latencyMs,
+        });
+      }
+    },
+  );
+
+  /* ================= Scheduler 24/7 ================= */
+
+  startScheduler((scope, workflow, triggerSource) =>
+    executeWorkflowDag(scope, workflow, triggerSource, undefined, {
+      selfBase: SELF_BASE,
+      aiClient: createGeminiClient(),
+    }),
+  );
+
+  /* ================= Vite dev middleware / static dist ================= */
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {
@@ -951,5 +612,10 @@ Format Output WAJIB JSON:
     console.log(`KinetikFlow Studio server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+// Tangkap error startup yang tidak tertangani agar jelas (bukan crash senyap).
+process.on('unhandledRejection', (reason) => {
+  console.error('[fatal] Unhandled rejection:', reason);
+});
 
 void startServer();
