@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Calendar,
@@ -78,6 +78,18 @@ export function GoogleWorkspaceHub({
     isDestructive?: boolean;
     onConfirm: () => Promise<void>;
   } | null>(null);
+
+  // [U7] Aksesibilitas dialog: focus saat terbuka + tutup dengan Escape.
+  const confirmDialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!pendingConfirmAction) return;
+    confirmDialogRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingConfirmAction(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingConfirmAction]);
 
   // Drive state
   const [driveFiles, setDriveFiles] = useState<DriveFileItem[]>([]);
@@ -621,10 +633,28 @@ export function GoogleWorkspaceHub({
                   <p className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate max-w-[180px]">
                     {user.displayName || user.email}
                   </p>
-                  <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono">
-                    ● Workspace Terhubung
+                  <p
+                    className={`text-[11px] font-mono ${
+                      accessToken
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {accessToken ? '● Workspace Terhubung' : '● Perlu Sambungkan Ulang'}
                   </p>
                 </div>
+                {/* [K5] Access token tidak bertahan setelah reload halaman —
+                    sediakan tombol sambungkan ulang (popup consent Google). */}
+                {!accessToken && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSignIn()}
+                    className="h-9 px-3 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Sambungkan Ulang</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleSignOut()}
@@ -1160,16 +1190,17 @@ export function GoogleWorkspaceHub({
               ) : (
                 <div className="space-y-2 max-h-[300px] overflow-y-auto">
                   {chatSpaces.map((s) => (
-                    <div
+                    <button
                       key={s.name}
+                      type="button"
                       onClick={() => setChatSpaceName(s.name)}
-                      className="p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950 cursor-pointer hover:border-blue-400"
+                      className="w-full text-left p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950 cursor-pointer hover:border-blue-400 transition-colors"
                     >
                       <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                         {s.displayName || s.name}
                       </p>
                       <p className="text-[11px] text-slate-500 font-mono">{s.name}</p>
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
@@ -1187,7 +1218,9 @@ export function GoogleWorkspaceHub({
                   <span>Catatan Alur Kerja &amp; Memo Cepat</span>
                 </h2>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  Catatan operasional alur kerja disimpan secara persisten ke Cloud Firestore terpusat.
+                  Catatan operasional disimpan secara persisten di perangkat Anda (localStorage
+                  browser). Sinkronisasi catatan ke Cloud Firestore dapat ditambahkan sebagai
+                  peningkatan berikutnya.
                 </p>
               </div>
 
@@ -1262,9 +1295,19 @@ export function GoogleWorkspaceHub({
       {/* Mandatory User Confirmation Modal for Destructive or Mutating Operations */}
       {pendingConfirmAction && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-lg shadow-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 animate-in fade-in zoom-in-95 duration-150">
+          <div
+            ref={confirmDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-dialog-title"
+            tabIndex={-1}
+            className="w-full max-w-md bg-white dark:bg-slate-900 rounded-lg shadow-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 animate-in fade-in zoom-in-95 duration-150 focus:outline-none"
+          >
             <div>
-              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              <h3
+                id="confirm-dialog-title"
+                className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+              >
                 {pendingConfirmAction.title}
               </h3>
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-2 leading-relaxed">

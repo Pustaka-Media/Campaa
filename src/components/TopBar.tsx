@@ -145,8 +145,9 @@ export function TopBar({
             className="h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Play className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-current" />
-            <span className="hidden xs:inline">{isRunning ? 'Menjalankan...' : 'Jalankan Alur'}</span>
-            <span className="xs:hidden">Jalankan</span>
+            {/* [U1] Tailwind v4 tidak punya breakpoint `xs` — gunakan `sm`. */}
+            <span className="hidden sm:inline">{isRunning ? 'Menjalankan...' : 'Jalankan Alur'}</span>
+            <span className="sm:hidden">Jalankan</span>
           </button>
 
           {/* AI Copilot Assistant Trigger */}

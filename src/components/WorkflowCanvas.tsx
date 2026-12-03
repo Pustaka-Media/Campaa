@@ -29,6 +29,8 @@ interface WorkflowCanvasProps {
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
   nodeStatuses: Record<string, { status: NodeRunStatus; durationMs?: number }>;
+  /** [F4] Sedang ada eksekusi — tampilkan pill status global. */
+  isExecuting?: boolean;
   onSelectNode: (id: string | null) => void;
   onSelectEdge: (id: string | null) => void;
   onMoveNode: (id: string, x: number, y: number) => void;
@@ -87,6 +89,7 @@ export function WorkflowCanvas({
   selectedNodeId,
   selectedEdgeId,
   nodeStatuses,
+  isExecuting = false,
   onSelectNode,
   onSelectEdge,
   onMoveNode,
@@ -185,6 +188,9 @@ export function WorkflowCanvas({
     }
     onSelectNode(null);
     onSelectEdge(null);
+    // [U4] Tangkap pointer agar pan tetap-tracking walau kursor keluar
+    // dari kontainer sebelum tombol dilepas.
+    containerRef.current?.setPointerCapture(e.pointerId);
     setPanning({
       startClientX: e.clientX,
       startClientY: e.clientY,
@@ -402,6 +408,9 @@ export function WorkflowCanvas({
                 e.stopPropagation();
                 onSelectNode(node.id);
                 onSelectEdge(null);
+                // [U4] Pointer capture: drag tidak "menempel" saat kursor
+                // keluar dari kontainer kanvas.
+                containerRef.current?.setPointerCapture(e.pointerId);
                 setDraggingNode({
                   id: node.id,
                   startClientX: e.clientX,
@@ -570,6 +579,17 @@ export function WorkflowCanvas({
               Tambahkan node dari palet kiri atau ketik perintah di bilah Rakit AI di atas.
             </p>
           </div>
+        </div>
+      )}
+
+      {/* [F4] Global execution indicator */}
+      {isExecuting && (
+        <div
+          role="status"
+          className="absolute top-4 right-4 z-20 flex items-center gap-2 bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 rounded-md px-3 py-2 shadow-xs text-xs font-medium text-blue-700 dark:text-blue-300"
+        >
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <span>Menjalankan alur kerja…</span>
         </div>
       )}
 

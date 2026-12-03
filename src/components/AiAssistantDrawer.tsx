@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ExecutionRun, WorkflowDefinition } from '../types/workflow';
+import { apiFetch } from '../lib/api';
 
 interface AiAssistantDrawerProps {
   isOpen: boolean;
@@ -24,6 +25,8 @@ interface AiAssistantDrawerProps {
   onToggle24x7: (id: string, active: boolean) => void;
   onAutoLayout: () => void;
   onCreateWorkflow: (wf?: WorkflowDefinition) => void;
+  /** [F6] Menambahkan workflow hasil perakitan AI dari respons copilot. */
+  onAddWorkflow?: (wf: WorkflowDefinition) => void;
   onOpenWorkspaceHub?: () => void;
 }
 
@@ -76,6 +79,7 @@ export function AiAssistantDrawer({
   onToggle24x7,
   onAutoLayout,
   onCreateWorkflow,
+  onAddWorkflow,
   onOpenWorkspaceHub,
 }: AiAssistantDrawerProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -123,7 +127,7 @@ Apa yang ingin Anda kerjakan sekarang?`,
     setIsThinking(true);
 
     try {
-      const resp = await fetch('/api/agent/assistant', {
+      const resp = await apiFetch('/api/agent/assistant', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -168,11 +172,22 @@ Apa yang ingin Anda kerjakan sekarang?`,
           label: 'Membuka Google Workspace Hub untuk draf dokumen',
         };
       } else if (data.actionType === 'create_workflow') {
-        onCreateWorkflow();
-        actionExecuted = {
-          type: 'create_workflow',
-          label: 'Alur kerja baru berhasil dibuat',
-        };
+        // [F6] Bila server mengembalikan workflow hasil perakitan AI,
+        // pakai itu; fallback ke alur kosong bila perakitan tidak tersedia.
+        const assembled = data.workflow as WorkflowDefinition | undefined;
+        if (assembled && onAddWorkflow) {
+          onAddWorkflow(assembled);
+          actionExecuted = {
+            type: 'create_workflow',
+            label: `Alur AI "${assembled.name}" (${assembled.nodes.length} node) berhasil dirakit`,
+          };
+        } else {
+          onCreateWorkflow();
+          actionExecuted = {
+            type: 'create_workflow',
+            label: 'Alur kerja baru (kosong) dibuat — gunakan Rakit Workflow AI untuk perakitan penuh',
+          };
+        }
       }
 
       const assistantMsg: ChatMessage = {
@@ -216,6 +231,7 @@ Apa yang ingin Anda kerjakan sekarang?`,
   return (
     <div
       role="dialog"
+      aria-modal="false"
       aria-label="Asisten AI KinetikFlow"
       className="fixed inset-y-0 right-0 z-50 w-full sm:w-[420px] md:w-[460px] bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col justify-between overflow-hidden animate-in slide-in-from-right duration-200"
     >

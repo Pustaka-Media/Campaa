@@ -378,6 +378,12 @@ export function NodeInspector({
               Contoh: <code className="font-mono">ai.priority === "tinggi"</code> atau{' '}
               <code className="font-mono">input.amount &gt; 1000000</code>
             </p>
+            {/* [L4] Dokumentasikan operator yang didukung engine kondisi. */}
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+              Operator didukung (satu kondisi per node):{' '}
+              <code className="font-mono">&gt; &lt; &gt;= &lt;= == === != !== contains</code>.
+              Gunakan beberapa node kondisi berantai untuk logika AND/OR.
+            </p>
           </div>
         )}
 

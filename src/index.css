@@ -1,4 +1,7 @@
 @import "tailwindcss";
+/* [U2] Plugin animasi untuk kelas animate-in/slide-in/fade-in/zoom-in
+   yang dipakai drawer & modal — sebelumnya tidak terpasang. */
+@import "tw-animate-css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
