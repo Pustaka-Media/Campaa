@@ -15,12 +15,13 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Request, Response } from 'express';
+import type { Express, Request, Response } from 'express';
 import { Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import type { ExecutionRun, WorkflowDefinition } from './src/types/workflow';
 
 import { assembleWorkflowFromPrompt } from './server/assembler';
+import { verifyFirebaseIdToken } from './server/auth';
 import { executeWorkflowDag } from './server/dag';
 import { createGeminiClient } from './server/gemini';
 import {
@@ -28,6 +29,9 @@ import {
   countScopeActive,
   countScopeWorkflows,
   createScope,
+  destroyScope,
+  extractBearerToken,
+  findWorkflowByWebhookKey,
   readScopeFrom,
   requireScope,
   SCOPE_LIMITS,
@@ -67,7 +71,7 @@ function safeParseJson(text: string | undefined, fallback: unknown = {}): unknow
   }
 }
 
-async function startServer() {
+export async function createApp(): Promise<Express> {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
@@ -85,13 +89,87 @@ async function startServer() {
     });
   });
 
-  // Issuance sesi/scope per klien — dipanggil sekali oleh frontend. [K1]
+  // Issuance sesi/scope per klien. Jika Firebase ID token disertakan,
+  // scope diikat ke UID terverifikasi — bukan UID kiriman klien. [K1]
   app.post(
     '/api/session',
-    rateLimit({ windowMs: 60_000, max: 10, key: 'session' }),
-    (_req: Request, res: Response) => {
-      const scope = createScope();
-      res.json({ scopeToken: scope.scopeToken });
+    rateLimit({ windowMs: 60_000, max: 20, key: 'session' }),
+    async (req: Request, res: Response) => {
+      const idToken = extractBearerToken(req);
+      let owner: { uid: string; email: string | null } | null = null;
+      if (idToken) {
+        try {
+          const identity = await verifyFirebaseIdToken(idToken);
+          owner = { uid: identity.uid, email: identity.email };
+        } catch {
+          res.status(401).json({
+            error: 'Token identitas Firebase tidak valid atau sudah kedaluwarsa.',
+            code: 'AUTH_INVALID',
+          });
+          return;
+        }
+      }
+      const scope = createScope(owner);
+      if (!scope) {
+        res.status(503).json({
+          error: 'Kapasitas sesi server penuh. Coba lagi beberapa saat.',
+        });
+        return;
+      }
+      res.json({ scopeToken: scope.scopeToken, ownerUid: scope.ownerUid });
+    },
+  );
+
+  // Logout menghentikan scheduler dan membuang scope dari memori server.
+  app.post('/api/session/logout', requireScope, (req: Request, res: Response) => {
+    const scope = getScope(req);
+    destroyScope(scope.scopeToken);
+    res.json({ loggedOut: true });
+  });
+
+  // Ingress webhook publik. webhookKey adalah capability secret per workflow.
+  app.post(
+    '/api/webhooks/:key',
+    rateLimit({ windowMs: 60_000, max: 120, key: 'webhook' }),
+    async (req: Request, res: Response) => {
+      const key = String(req.params.key || '');
+      if (!/^[a-f0-9]{32,128}$/i.test(key)) {
+        res.status(404).json({ error: 'Webhook tidak ditemukan.' });
+        return;
+      }
+      const found = findWorkflowByWebhookKey(key);
+      if (!found) {
+        res.status(404).json({ error: 'Webhook tidak ditemukan.' });
+        return;
+      }
+      const triggers = found.workflow.nodes.filter((n) => n.category === 'trigger');
+      const acceptsWebhook =
+        triggers.length === 0
+          ? found.workflow.triggerType === 'webhook'
+          : triggers.some((node) => node.config.triggerKind === 'webhook');
+      if (!acceptsWebhook) {
+        res.status(409).json({ error: 'Workflow ini tidak memakai pemicu webhook.' });
+        return;
+      }
+      const payloadValidation = validateCustomPayload(req.body);
+      if (!payloadValidation.ok) {
+        res.status(400).json({ error: payloadValidation.error });
+        return;
+      }
+      try {
+        const execution = await executeWorkflowDag(
+          found.scope,
+          found.workflow,
+          'webhook',
+          req.body as Record<string, unknown>,
+          { selfBase: SELF_BASE, aiClient: createGeminiClient() },
+        );
+        res.json({ accepted: true, execution });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Eksekusi webhook gagal.',
+        });
+      }
     },
   );
 
@@ -138,6 +216,74 @@ async function startServer() {
     res.json({ workflows: Array.from(getScope(req).workflows.values()) });
   });
 
+  // Sinkronisasi snapshot Firestore milik pengguna ke runtime Express.
+  // Membuat satu sumber kebenaran untuk scheduler tanpa seed implisit.
+  app.post('/api/workflows/sync', (req: Request, res: Response) => {
+    const scope = getScope(req);
+    const incoming = req.body?.workflows;
+    if (!Array.isArray(incoming) || incoming.length > SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+      res.status(400).json({
+        error: `workflows harus berupa array maksimal ${SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE} item.`,
+      });
+      return;
+    }
+
+    const seenIds = new Set<string>();
+    const sanitized: WorkflowDefinition[] = [];
+    for (const candidate of incoming) {
+      const validation = validateWorkflowPayload(candidate);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+      const id = String((candidate as WorkflowDefinition).id);
+      if (seenIds.has(id)) {
+        res.status(400).json({ error: `ID workflow duplikat pada sinkronisasi: "${id}".` });
+        return;
+      }
+      seenIds.add(id);
+      sanitized.push(
+        sanitizeWorkflowPayload(candidate, scope.workflows.get(id)),
+      );
+    }
+
+    const requestedActive = sanitized.filter((wf) => wf.active24x7).length;
+    const otherActive = countGlobalActive() - countScopeActive(scope);
+    if (requestedActive > SCOPE_LIMITS.MAX_ACTIVE_24X7_PER_SCOPE) {
+      res.status(409).json({
+        error: `Snapshot memiliki ${requestedActive} agen aktif; batas per sesi ${SCOPE_LIMITS.MAX_ACTIVE_24X7_PER_SCOPE}.`,
+      });
+      return;
+    }
+    if (otherActive + requestedActive > SCOPE_LIMITS.MAX_ACTIVE_24X7_GLOBAL) {
+      res.status(409).json({
+        error: 'Kapasitas agen 24/7 server tidak cukup untuk mengaktifkan snapshot ini.',
+      });
+      return;
+    }
+
+    const next = new Map<string, WorkflowDefinition>();
+    for (const workflow of sanitized) {
+      next.set(workflow.id, workflow);
+      const wasActive = scope.workflows.get(workflow.id)?.active24x7 ?? false;
+      if (workflow.active24x7 && !wasActive) {
+        scope.lastScheduledRunAt.set(workflow.id, Date.now());
+      }
+      if (!workflow.active24x7) {
+        scope.lastScheduledRunAt.delete(workflow.id);
+        scope.runningWorkflows.delete(workflow.id);
+      }
+    }
+    for (const id of scope.workflows.keys()) {
+      if (!next.has(id)) {
+        scope.lastScheduledRunAt.delete(id);
+        scope.runningWorkflows.delete(id);
+      }
+    }
+    scope.workflows = next;
+    res.json({ workflows: Array.from(next.values()) });
+  });
+
   app.post('/api/workflows', (req: Request, res: Response) => {
     const scope = getScope(req);
     const validation = validateWorkflowPayload(req.body);
@@ -170,10 +316,16 @@ async function startServer() {
       return;
     }
     const existing = scope.workflows.get(id);
-    const workflow = sanitizeWorkflowPayload({ ...req.body, id });
-    // Flag 24/7 dipertahankan dari store — tidak bisa diubah lewat PUT.
+    // PUT dengan ID baru tidak boleh menjadi jalan pintas kuota workflow.
+    if (!existing && countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+      res.status(409).json({
+        error: `Batas ${SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE} workflow per sesi tercapai.`,
+      });
+      return;
+    }
+    // Editor adalah sumber definisi terbaru; flag 24/7 hanya lewat toggle.
+    const workflow = sanitizeWorkflowPayload({ ...req.body, id }, existing);
     workflow.active24x7 = existing?.active24x7 ?? false;
-    workflow.scheduleIntervalSec = existing?.scheduleIntervalSec ?? workflow.scheduleIntervalSec;
     workflow.updatedAt = new Date().toISOString();
     scope.workflows.set(id, workflow);
     res.json({ workflow });
@@ -181,7 +333,11 @@ async function startServer() {
 
   app.delete('/api/workflows/:id', (req: Request, res: Response) => {
     const scope = getScope(req);
-    const deleted = scope.workflows.delete(req.params.id);
+    const id = req.params.id;
+    const deleted = scope.workflows.delete(id);
+    // Hapus seluruh artefak scheduler agar workflow tidak hidup kembali.
+    scope.lastScheduledRunAt.delete(id);
+    scope.runningWorkflows.delete(id);
     res.json({ deleted });
   });
 
@@ -190,27 +346,25 @@ async function startServer() {
     const scope = getScope(req);
     const id = req.params.id;
 
-    // Opsional: sertakan body.workflow untuk upsert dulu (sumber state editor).
+    // Selalu pakai definisi editor terbaru bila disertakan — termasuk saat
+    // workflow sudah ada. Flag aktif ditentukan terpisah di bawah guard kuota.
+    let existing = scope.workflows.get(id);
     if (req.body?.workflow) {
-      const validation = validateWorkflowPayload(req.body.workflow);
+      const validation = validateWorkflowPayload({ ...req.body.workflow, id });
       if (!validation.ok) {
         res.status(400).json({ error: validation.error });
         return;
       }
-      if (!scope.workflows.has(id) && countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+      if (!existing && countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
         res.status(409).json({ error: 'Batas jumlah workflow per sesi tercapai.' });
         return;
       }
-      if (!scope.workflows.has(id)) {
-        // Upsert selalu dalam keadaan non-aktif — aktivasi hanya terjadi
-        // di bawah guard kuota pada blok di bawah (anti bypass). [K3]
-        const fresh = sanitizeWorkflowPayload({ ...req.body.workflow, id });
-        fresh.active24x7 = false;
-        scope.workflows.set(id, fresh);
-      }
+      const fresh = sanitizeWorkflowPayload({ ...req.body.workflow, id }, existing);
+      fresh.active24x7 = existing?.active24x7 ?? false;
+      scope.workflows.set(id, fresh);
+      existing = fresh;
     }
 
-    const existing = scope.workflows.get(id);
     if (!existing) {
       res.status(404).json({ error: 'Workflow tidak ditemukan.' });
       return;
@@ -233,10 +387,14 @@ async function startServer() {
       }
     }
 
-    const intervalSec =
-      typeof req.body?.scheduleIntervalSec === 'number' && req.body.scheduleIntervalSec >= 10
+    const requestedInterval =
+      typeof req.body?.scheduleIntervalSec === 'number'
         ? req.body.scheduleIntervalSec
         : existing.scheduleIntervalSec;
+    const intervalSec = Math.min(
+      86_400,
+      Math.max(10, Math.round(Number(requestedInterval) || 60)),
+    );
 
     const updated: WorkflowDefinition = {
       ...existing,
@@ -273,18 +431,15 @@ async function startServer() {
           return;
         }
 
-        const workflow = sanitizeWorkflowPayload(wf);
-        const existing = scope.workflows.get(workflow.id);
-        // Run tidak boleh mengaktifkan/menonaktifkan 24/7 — pertahankan flag store.
+        const existing = scope.workflows.get(String(wf.id));
+        // Run memakai definisi editor terbaru, tetapi tidak dapat mengubah
+        // flag 24/7 (hanya endpoint toggle).
+        const workflow = sanitizeWorkflowPayload(wf, existing);
         workflow.active24x7 = existing?.active24x7 ?? false;
-        workflow.scheduleIntervalSec =
-          existing?.scheduleIntervalSec ?? workflow.scheduleIntervalSec;
 
-        if (!scope.workflows.has(workflow.id)) {
-          if (countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
-            res.status(409).json({ error: 'Batas jumlah workflow per sesi tercapai.' });
-            return;
-          }
+        if (!existing && countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+          res.status(409).json({ error: 'Batas jumlah workflow per sesi tercapai.' });
+          return;
         }
         scope.workflows.set(workflow.id, workflow);
 
@@ -330,11 +485,12 @@ async function startServer() {
     }
 
     try {
-      const assembled = await assembleWorkflowFromPrompt(ai, prompt);
+      const rawAssembled = await assembleWorkflowFromPrompt(ai, prompt);
       if (countScopeWorkflows(scope) >= SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
         res.status(409).json({ error: 'Batas jumlah workflow per sesi tercapai.' });
         return;
       }
+      const assembled = sanitizeWorkflowPayload(rawAssembled);
       assembled.active24x7 = false;
       scope.workflows.set(assembled.id, assembled);
       res.json({ workflow: assembled });
@@ -467,8 +623,9 @@ Format Output WAJIB JSON:
       // [F6] Saat diminta membuat alur baru, rakit workflow AI nyata.
       if (actionType === 'create_workflow') {
         try {
-          const assembled = await assembleWorkflowFromPrompt(ai, prompt);
+          const rawAssembled = await assembleWorkflowFromPrompt(ai, prompt);
           if (countScopeWorkflows(scope) < SCOPE_LIMITS.MAX_WORKFLOWS_PER_SCOPE) {
+            const assembled = sanitizeWorkflowPayload(rawAssembled);
             assembled.active24x7 = false;
             scope.workflows.set(assembled.id, assembled);
             result.workflow = assembled;
@@ -580,8 +737,13 @@ Format Output WAJIB JSON:
     },
   );
 
-  /* ================= Scheduler 24/7 ================= */
+  return app;
+}
 
+export async function startServer() {
+  const app = await createApp();
+
+  /* ================= Scheduler 24/7 ================= */
   startScheduler((scope, workflow, triggerSource) =>
     executeWorkflowDag(scope, workflow, triggerSource, undefined, {
       selfBase: SELF_BASE,
@@ -590,7 +752,6 @@ Format Output WAJIB JSON:
   );
 
   /* ================= Vite dev middleware / static dist ================= */
-
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {
@@ -618,4 +779,8 @@ process.on('unhandledRejection', (reason) => {
   console.error('[fatal] Unhandled rejection:', reason);
 });
 
-void startServer();
+const invokedDirectly =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) {
+  void startServer();
+}

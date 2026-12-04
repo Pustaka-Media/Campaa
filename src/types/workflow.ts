@@ -27,6 +27,8 @@ export interface NodeConfig {
   bodyJson?: string;
   authType?: 'none' | 'bearer' | 'api_key';
   authHeaderName?: string;
+  /** Secret untuk bearer/API key. Disimpan bersama definisi workflow. */
+  authSecret?: string;
 
   // Condition config
   conditionExpression?: string;
@@ -68,6 +70,8 @@ export interface WorkflowDefinition {
   scheduleIntervalSec: number;
   triggerType: 'webhook' | 'schedule' | 'manual';
   updatedAt: string;
+  /** Kunci acak untuk endpoint webhook publik per workflow. */
+  webhookKey?: string;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
 }

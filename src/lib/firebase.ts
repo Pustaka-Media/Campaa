@@ -217,6 +217,10 @@ export function subscribeUserWorkflows(
             scheduleIntervalSec: Number(data.scheduleIntervalSec) || 60,
             triggerType: data.triggerType || 'webhook',
             updatedAt: data.updatedAt || new Date().toISOString(),
+            webhookKey:
+              typeof data.webhookKey === 'string' && /^[a-f0-9]{32,128}$/i.test(data.webhookKey)
+                ? data.webhookKey
+                : undefined,
             nodes: Array.isArray(nodes) ? nodes : [],
             edges: Array.isArray(edges) ? edges : [],
           });
@@ -251,7 +255,8 @@ export async function saveWorkflowToFirestore(
         active24x7: Boolean(workflow.active24x7),
         scheduleIntervalSec: Number(workflow.scheduleIntervalSec) || 60,
         triggerType: workflow.triggerType || 'webhook',
-        updatedAt: new Date().toISOString(),
+        updatedAt: workflow.updatedAt || new Date().toISOString(),
+        webhookKey: workflow.webhookKey || null,
         nodes: JSON.stringify(workflow.nodes),
         edges: JSON.stringify(workflow.edges),
       },

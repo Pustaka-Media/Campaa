@@ -1,5 +1,7 @@
 # 🔍 Audit Menyeluruh — KinetikFlow (Pustaka-Media/Campaa)
 
+> **Status per audit ulang 3 Desember 2026:** ditemukan regresi dan celah baru yang membuat klaim "SEMUA PERBAIKAN DITERAPKAN" tidak berlaku penuh. Lihat **`AUDIT-ULANG.md`** untuk bukti runtime dan prioritas perbaikan terbaru.
+
 **Tanggal audit:** 3 Desember 2026
 **Branch:** `arena/34a765ca-campaa` (base `a009487`)
 **Cakupan:** Sistem & arsitektur, logika backend (DAG engine, scheduler, AI), logika frontend (React), UI/UX, keamanan, kualitas kode, dependensi.

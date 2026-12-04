@@ -32,12 +32,20 @@ export interface ScopeStore {
   /** Workflow yang sedang berjalan (anti tumpang-tindih scheduler). */
   runningWorkflows: Set<string>;
   createdAt: number;
+  /** Aktivitas terakhir scope; dipakai untuk TTL/eviction. */
+  lastSeenAt: number;
+  /** UID Firebase terverifikasi, atau null untuk sesi tamu. */
+  ownerUid: string | null;
+  ownerEmail: string | null;
 }
 
 export const MAX_WORKFLOWS_PER_SCOPE = 50;
 export const MAX_ACTIVE_24X7_PER_SCOPE = 3;
 export const MAX_ACTIVE_24X7_GLOBAL = 12;
 export const MAX_EXECUTIONS_PER_SCOPE = 50;
+/** Batas scope in-memory dan TTL idle untuk mencegah memory leak. */
+export const MAX_SCOPES = 500;
+export const SCOPE_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface ScopedRequest extends Request {
   scope: ScopeStore;
@@ -261,10 +269,37 @@ export async function guardedFetch(
   throw new Error('Terlalu banyak redirect (maks 3 hop).');
 }
 
-/** Baca body dengan batas ukuran (anti memory blowup dari respons jahat). */
-export async function readBodyCapped(resp: globalThis.Response, maxBytes = 1_000_000): Promise<string> {
-  const text = await resp.text();
-  return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+/**
+ * Baca body dengan batas ukuran secara streaming. Berhenti mengunduh setelah
+ * maxBytes sehingga respons jahat tidak memenuhi memori server.
+ */
+export async function readBodyCapped(
+  resp: globalThis.Response,
+  maxBytes = 1_000_000,
+): Promise<string> {
+  if (!resp.body) return '';
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - total;
+      chunks.push(value.byteLength > remaining ? value.slice(0, remaining) : value);
+      total += Math.min(value.byteLength, remaining);
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 /* ============================================================
