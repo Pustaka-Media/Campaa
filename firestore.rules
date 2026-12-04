@@ -16,7 +16,9 @@ service cloud.firestore {
 
     function isValidWorkflow(data) {
       return data.keys().hasAll(['id', 'userId', 'name', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'userId', 'name', 'description', 'active24x7', 'scheduleIntervalSec', 'triggerType', 'updatedAt', 'nodes', 'edges']) &&
+        data.keys().hasOnly(['id', 'userId', 'name', 'description', 'active24x7', 'scheduleIntervalSec', 'triggerType', 'updatedAt', 'nodes', 'edges', 'webhookKey']) &&
+        (!data.keys().has('webhookKey') || data.webhookKey == null ||
+          (data.webhookKey is string && data.webhookKey.matches('^[a-fA-F0-9]{32,128}$'))) &&
         data.id is string && data.id.size() <= 128 &&
         data.userId is string && data.userId == request.auth.uid &&
         data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&

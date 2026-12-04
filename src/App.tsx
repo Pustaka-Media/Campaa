@@ -20,7 +20,7 @@ import { ExecutionDrawer } from './components/ExecutionDrawer';
 import { NodeInspector } from './components/NodeInspector';
 import { type AppView, type SyncStatus, TopBar } from './components/TopBar';
 import { WorkflowCanvas } from './components/WorkflowCanvas';
-import { NODE_PALETTE, type NodePaletteItem, SEED_WORKFLOWS } from './data/seedWorkflows';
+import { NODE_PALETTE, type NodePaletteItem } from './data/seedWorkflows';
 import {
   auth,
   deleteWorkflowFromFirestore,
@@ -42,7 +42,12 @@ import type {
   WorkflowDefinition,
   WorkflowNode,
 } from './types/workflow';
-import { apiFetch } from './lib/api';
+import {
+  apiFetch,
+  clearLegacyScopeStorage,
+  purgeScopeForIdentity,
+  resetScopeCache,
+} from './lib/api';
 import {
   autoLayoutNodes,
   getTopologicalOrder,
@@ -64,8 +69,37 @@ const GoogleWorkspaceHub = lazy(() =>
   import('./components/GoogleWorkspaceHub').then((m) => ({ default: m.GoogleWorkspaceHub })),
 );
 
-const STORAGE_KEY = 'kinetikflow_workflows_v1';
+const WORKFLOW_STORAGE_PREFIX = 'kinetikflow_workflows_v2';
+const EXECUTION_STORAGE_PREFIX = 'kinetikflow_executions_v2';
+const LEGACY_WORKFLOW_KEY = 'kinetikflow_workflows_v1';
 const DARK_MODE_KEY = 'kinetikflow_dark_v1';
+
+function identityStorageSuffix(uid: string | null): string {
+  return uid ? `uid:${uid}` : 'guest';
+}
+
+function workflowStorageKey(uid: string | null): string {
+  return `${WORKFLOW_STORAGE_PREFIX}:${identityStorageSuffix(uid)}`;
+}
+
+function executionStorageKey(uid: string | null): string {
+  return `${EXECUTION_STORAGE_PREFIX}:${identityStorageSuffix(uid)}`;
+}
+
+function loadStoredArray<T>(key: string): T[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function createWebhookKey(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 function ViewFallback() {
   return (
@@ -108,27 +142,13 @@ export default function App() {
   const [isAuthLoading, setIsAuthLoading] = useState(true);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('offline');
 
-  const [workflows, setWorkflows] = useState<WorkflowDefinition[]>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return SEED_WORKFLOWS;
-  });
-
-  const [activeWorkflowId, setActiveWorkflowId] = useState<string>(
-    () => workflows[0]?.id ?? SEED_WORKFLOWS[0].id,
-  );
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(() =>
-    typeof window !== 'undefined' && window.innerWidth >= 1024
-      ? (workflows[0]?.nodes[1]?.id ?? null)
-      : null,
-  );
+  // Workspace dimulai kosong dan dimuat per identitas setelah Firebase Auth
+  // selesai resolve. Tidak ada seed workflow otomatis. [K1]
+  const [identityUid, setIdentityUid] = useState<string | null | undefined>(undefined);
+  const [workspaceIdentity, setWorkspaceIdentity] = useState<string | null | undefined>(undefined);
+  const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
+  const [activeWorkflowId, setActiveWorkflowId] = useState<string>('');
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [mobilePaletteOpen, setMobilePaletteOpen] = useState(false);
 
@@ -170,30 +190,74 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // Persist workflows locally
+  // Persist hanya ke namespace identitas aktif. Guard workspaceIdentity
+  // mencegah state akun lama tertulis ke namespace akun berikutnya.
   useEffect(() => {
+    if (workspaceIdentity === undefined) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(workflows));
+      localStorage.setItem(workflowStorageKey(workspaceIdentity), JSON.stringify(workflows));
     } catch {
       // ignore storage errors
     }
-  }, [workflows]);
+  }, [workflows, workspaceIdentity]);
+
+  useEffect(() => {
+    if (workspaceIdentity === undefined) return;
+    try {
+      localStorage.setItem(executionStorageKey(workspaceIdentity), JSON.stringify(executions));
+    } catch {
+      // ignore storage errors
+    }
+  }, [executions, workspaceIdentity]);
 
   // Firebase Auth state listener
   useEffect(() => {
+    clearLegacyScopeStorage();
+    try {
+      // Format lama tidak terikat akun; hapus agar tidak bocor antar-login.
+      localStorage.removeItem(LEGACY_WORKFLOW_KEY);
+    } catch {
+      // abaikan
+    }
     const unsub = initAuth(
       (user) => {
         setCurrentUser(user);
+        setIdentityUid(user.uid);
         setIsAuthLoading(false);
       },
       () => {
         setCurrentUser(null);
+        setIdentityUid(null);
         setIsAuthLoading(false);
         setSyncStatus('offline');
       },
     );
     return () => unsub();
   }, []);
+
+  // Reset workspace ketika identitas berubah (login, logout, ganti akun).
+  useEffect(() => {
+    if (identityUid === undefined) return;
+    resetScopeCache();
+    const storedWorkflows = loadStoredArray<WorkflowDefinition>(
+      workflowStorageKey(identityUid),
+    );
+    const storedExecutions = loadStoredArray<ExecutionRun>(
+      executionStorageKey(identityUid),
+    );
+    setWorkflows(storedWorkflows);
+    setActiveWorkflowId(storedWorkflows[0]?.id ?? '');
+    setSelectedNodeId(
+      typeof window !== 'undefined' && window.innerWidth >= 1024
+        ? (storedWorkflows[0]?.nodes[1]?.id ?? storedWorkflows[0]?.nodes[0]?.id ?? null)
+        : null,
+    );
+    setExecutions(storedExecutions);
+    setLatestRun(storedExecutions[0] ?? null);
+    setNodeStatuses({});
+    setDrawerOpen(false);
+    setWorkspaceIdentity(identityUid);
+  }, [identityUid]);
 
   // Real-time Firestore sync when user is authenticated
   useEffect(() => {
@@ -203,30 +267,48 @@ export default function App() {
     }
 
     setSyncStatus('syncing');
+    const subscribedUid = currentUser.uid;
 
-    // Subscribe to user's workflows in Cloud Firestore
+    // Firestore adalah sumber kebenaran cloud. Snapshot kosong tetap
+    // diterapkan (tidak lagi memicu seed otomatis) dan disinkronkan ke
+    // runtime Express agar scheduler memakai versi yang sama.
     const unsubWorkflows = subscribeUserWorkflows(
-      currentUser.uid,
+      subscribedUid,
       async (cloudWorkflows) => {
-        setSyncStatus('synced');
-        if (cloudWorkflows.length > 0) {
-          setWorkflows(cloudWorkflows);
-          setActiveWorkflowId((currId) => {
-            const exists = cloudWorkflows.some((w) => w.id === currId);
-            return exists ? currId : cloudWorkflows[0].id;
+        if (auth.currentUser?.uid !== subscribedUid) return;
+        setWorkflows(cloudWorkflows);
+        setActiveWorkflowId((currId) => {
+          const exists = cloudWorkflows.some((w) => w.id === currId);
+          return exists ? currId : (cloudWorkflows[0]?.id ?? '');
+        });
+        try {
+          const resp = await apiFetch('/api/workflows/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ workflows: cloudWorkflows }),
           });
-        } else {
-          // Newly registered user: seed initial workflows to user's Firestore collection
-          setSyncStatus('syncing');
-          try {
-            for (const sw of SEED_WORKFLOWS) {
-              await saveWorkflowToFirestore(sw, currentUser.uid);
-            }
-            setSyncStatus('synced');
-          } catch (err) {
-            console.error('Error seeding workflows to Firestore:', err);
-            setSyncStatus('error');
+          const data = (await resp.json().catch(() => null)) as
+            | { workflows?: WorkflowDefinition[]; error?: string }
+            | null;
+          if (!resp.ok) throw new Error(data?.error || 'Gagal sinkronisasi ke server.');
+          if (Array.isArray(data?.workflows)) {
+            setWorkflows(data.workflows);
+            setActiveWorkflowId((currId) => {
+              const exists = data.workflows!.some((w) => w.id === currId);
+              return exists ? currId : (data.workflows![0]?.id ?? '');
+            });
           }
+          setSyncStatus('synced');
+        } catch (err) {
+          console.error('Express workflow sync error:', err);
+          setSyncStatus('error');
+          setBannerMessage({
+            type: 'error',
+            text:
+              err instanceof Error
+                ? err.message
+                : 'Gagal menyinkronkan workflow ke runtime server.',
+          });
         }
       },
       (err) => {
@@ -237,12 +319,11 @@ export default function App() {
 
     // Subscribe to user's executions in Cloud Firestore
     const unsubExecutions = subscribeUserExecutions(
-      currentUser.uid,
+      subscribedUid,
       (cloudRuns) => {
-        if (cloudRuns.length > 0) {
-          setExecutions(cloudRuns);
-          setLatestRun((prev) => prev ?? cloudRuns[0]);
-        }
+        if (auth.currentUser?.uid !== subscribedUid) return;
+        setExecutions(cloudRuns);
+        setLatestRun(cloudRuns[0] ?? null);
       },
       (err) => {
         console.error('Firestore executions sync error:', err);
@@ -281,13 +362,14 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (identityUid === undefined) return;
     void fetchExecutions();
     const timer = setInterval(() => {
       void fetchExecutions();
     }, 15_000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [identityUid]);
 
   const updateActiveWorkflow = (
     updater: (wf: WorkflowDefinition) => WorkflowDefinition,
@@ -500,6 +582,7 @@ export default function App() {
       scheduleIntervalSec: 60,
       triggerType: 'webhook',
       updatedAt: new Date().toISOString(),
+      webhookKey: createWebhookKey(),
       nodes: [
         {
           id: `trig-${Date.now().toString(36)}`,
@@ -524,60 +607,80 @@ export default function App() {
   };
 
   const handleDeleteWorkflow = async (workflowId: string) => {
-    if (workflows.length <= 1) {
+    // Hapus dari runtime Express lebih dulu agar scheduler berhenti,
+    // termasuk saat penghapusan Firestore gagal.
+    try {
+      const resp = await apiFetch(`/api/workflows/${workflowId}`, { method: 'DELETE' });
+      const data = (await resp.json().catch(() => null)) as { error?: string } | null;
+      if (!resp.ok) throw new Error(data?.error || 'Gagal menghapus dari server.');
+    } catch (err) {
       setBannerMessage({
         type: 'error',
-        text: 'Minimal harus ada 1 alur kerja di dalam studio.',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghentikan workflow di server. Coba lagi.',
       });
       return;
     }
+
+    let cloudDeleteFailed = false;
     if (currentUser) {
       try {
         await deleteWorkflowFromFirestore(workflowId);
       } catch (err) {
-        // [F1] Hapus lokal HANYA jika Firestore berhasil — hindari
-        // desinkronisasi where snapshot menghidupkan kembali alur terhapus.
+        cloudDeleteFailed = true;
         console.error('Failed to delete workflow from Firestore:', err);
-        setBannerMessage({
-          type: 'error',
-          text: 'Gagal menghapus dari Cloud Firestore. Alur kerja tidak dihapus agar data tetap konsisten.',
-        });
-        return;
       }
     }
+
     const nextWorkflows = workflows.filter((w) => w.id !== workflowId);
     setWorkflows(nextWorkflows);
     if (activeWorkflowId === workflowId) {
-      setActiveWorkflowId(nextWorkflows[0].id);
-      setSelectedNodeId(nextWorkflows[0].nodes[0]?.id ?? null);
+      setActiveWorkflowId(nextWorkflows[0]?.id ?? '');
+      setSelectedNodeId(nextWorkflows[0]?.nodes[0]?.id ?? null);
       setNodeStatuses({});
     }
     setBannerMessage({
-      type: 'info',
-      text: 'Alur kerja berhasil dihapus.',
+      type: cloudDeleteFailed ? 'error' : 'info',
+      text: cloudDeleteFailed
+        ? 'Workflow dihentikan di server dan dihapus lokal, tetapi penghapusan Cloud Firestore gagal. Sinkronisasi ulang mungkin diperlukan.'
+        : 'Alur kerja berhasil dihapus dan scheduler dihentikan.',
     });
   };
 
   const handleSaveWorkflow = async () => {
     setBannerMessage(null);
     if (currentUser) setSyncStatus('syncing');
+    const toSave: WorkflowDefinition = {
+      ...activeWorkflow,
+      webhookKey: activeWorkflow.webhookKey || createWebhookKey(),
+      updatedAt: new Date().toISOString(),
+    };
+    setWorkflows((prev) => prev.map((w) => (w.id === toSave.id ? toSave : w)));
     try {
-      const resp = await apiFetch(`/api/workflows/${activeWorkflow.id}`, {
+      const resp = await apiFetch(`/api/workflows/${toSave.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(activeWorkflow),
+        body: JSON.stringify(toSave),
       });
-      const data = await resp.json().catch(() => null);
-      if (!resp.ok) throw new Error(data?.error || 'Gagal menyimpan ke server.');
+      const data = (await resp.json().catch(() => null)) as
+        | { workflow?: WorkflowDefinition; error?: string }
+        | null;
+      if (!resp.ok || !data?.workflow) {
+        throw new Error(data?.error || 'Gagal menyimpan ke server.');
+      }
+      const saved = data.workflow;
+      setWorkflows((prev) => prev.map((w) => (w.id === saved.id ? saved : w)));
 
       if (currentUser) {
-        await saveWorkflowToFirestore(activeWorkflow, currentUser.uid);
+        await saveWorkflowToFirestore(saved, currentUser.uid);
         setSyncStatus('synced');
       }
 
       setBannerMessage({
         type: 'info',
-        text: `Workflow "${activeWorkflow.name}" tersimpan${
+        text: `Workflow "${saved.name}" tersimpan${
           currentUser ? ' ke Cloud Firestore' : ' secara lokal'
         } dan siap dijalankan.`,
       });
@@ -594,25 +697,41 @@ export default function App() {
     const target = workflows.find((w) => w.id === workflowId);
     if (!target) return;
     const previousState = target.active24x7;
+    const keyedTarget: WorkflowDefinition = {
+      ...target,
+      webhookKey: target.webhookKey || createWebhookKey(),
+    };
 
     // Update optimis di UI.
     setWorkflows((prev) =>
-      prev.map((w) => (w.id === workflowId ? { ...w, active24x7: active } : w)),
+      prev.map((w) =>
+        w.id === workflowId
+          ? { ...keyedTarget, active24x7: active }
+          : w,
+      ),
     );
     try {
-      // [F3/L3] Satu endpoint toggle atomik (upsert + guard kuota di server),
-      // bukan tulis ganda POST /api/workflows + toggle.
+      // Kirim definisi editor terbaru; server tidak lagi mengabaikan body
+      // hanya karena workflow sudah ada di store.
       const resp = await apiFetch(`/api/workflows/${workflowId}/toggle-24x7`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ active24x7: active, workflow: target }),
+        body: JSON.stringify({
+          active24x7: active,
+          scheduleIntervalSec: keyedTarget.scheduleIntervalSec,
+          workflow: { ...keyedTarget, active24x7: active },
+        }),
       });
-      if (!resp.ok) {
-        const data = (await resp.json().catch(() => null)) as { error?: string } | null;
+      const data = (await resp.json().catch(() => null)) as
+        | { workflow?: WorkflowDefinition; error?: string }
+        | null;
+      if (!resp.ok || !data?.workflow) {
         throw new Error(data?.error || 'Gagal mengubah status 24/7.');
       }
+      const updated = data.workflow;
+      setWorkflows((prev) => prev.map((w) => (w.id === workflowId ? updated : w)));
       if (currentUser) {
-        await saveWorkflowToFirestore({ ...target, active24x7: active }, currentUser.uid);
+        await saveWorkflowToFirestore(updated, currentUser.uid);
       }
     } catch (err) {
       // [F3] Kembalikan state optimis & tampilkan alasan (kuota penuh, dsb.)
@@ -622,6 +741,56 @@ export default function App() {
       setBannerMessage({
         type: 'error',
         text: err instanceof Error ? err.message : 'Gagal mengubah status 24/7.',
+      });
+    }
+  };
+
+  const handleUpdateInterval = async (workflowId: string, seconds: number) => {
+    const target = workflows.find((w) => w.id === workflowId);
+    if (!target) return;
+    const intervalSec = Math.min(86_400, Math.max(10, Math.round(seconds)));
+    if (intervalSec === target.scheduleIntervalSec) return;
+    const previousInterval = target.scheduleIntervalSec;
+    const updatedTarget: WorkflowDefinition = {
+      ...target,
+      scheduleIntervalSec: intervalSec,
+      webhookKey: target.webhookKey || createWebhookKey(),
+    };
+
+    setWorkflows((prev) =>
+      prev.map((w) => (w.id === workflowId ? updatedTarget : w)),
+    );
+    try {
+      const resp = await apiFetch(`/api/workflows/${workflowId}/toggle-24x7`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          active24x7: target.active24x7,
+          scheduleIntervalSec: intervalSec,
+          workflow: updatedTarget,
+        }),
+      });
+      const data = (await resp.json().catch(() => null)) as
+        | { workflow?: WorkflowDefinition; error?: string }
+        | null;
+      if (!resp.ok || !data?.workflow) {
+        throw new Error(data?.error || 'Gagal memperbarui interval scheduler.');
+      }
+      setWorkflows((prev) =>
+        prev.map((w) => (w.id === workflowId ? data.workflow! : w)),
+      );
+      if (currentUser) {
+        await saveWorkflowToFirestore(data.workflow, currentUser.uid);
+      }
+    } catch (err) {
+      setWorkflows((prev) =>
+        prev.map((w) =>
+          w.id === workflowId ? { ...w, scheduleIntervalSec: previousInterval } : w,
+        ),
+      );
+      setBannerMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal memperbarui interval scheduler.',
       });
     }
   };
@@ -712,13 +881,43 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    const uid = currentUser?.uid ?? null;
+    let serverLogoutFailed = false;
+    try {
+      // Panggil saat Firebase ID token masih tersedia: server menghentikan
+      // scheduler dan membuang scope akun.
+      const resp = await apiFetch('/api/session/logout', { method: 'POST' });
+      if (!resp.ok) serverLogoutFailed = true;
+    } catch {
+      serverLogoutFailed = true;
+    }
+
     try {
       await logout();
+      purgeScopeForIdentity(uid);
+      if (uid) {
+        try {
+          localStorage.removeItem(workflowStorageKey(uid));
+          localStorage.removeItem(executionStorageKey(uid));
+        } catch {
+          // abaikan
+        }
+      }
+      resetScopeCache();
       setCurrentUser(null);
       setSyncStatus('offline');
+      setWorkflows([]);
+      setExecutions([]);
+      setLatestRun(null);
+      setActiveWorkflowId('');
+      setSelectedNodeId(null);
+      setNodeStatuses({});
+      setIdentityUid(null);
       setBannerMessage({
-        type: 'info',
-        text: 'Anda telah keluar. Studio kini beroperasi dalam mode penyimpanan lokal.',
+        type: serverLogoutFailed ? 'error' : 'info',
+        text: serverLogoutFailed
+          ? 'Anda keluar, tetapi sesi server tidak dapat dikonfirmasi berhenti. Scheduler akan dibersihkan oleh TTL.'
+          : 'Anda telah keluar. Scope server, scheduler, dan data lokal akun telah dibersihkan.',
       });
     } catch {
       setBannerMessage({
@@ -731,12 +930,16 @@ export default function App() {
   // [F6] Dipakai bersama oleh bilah Rakit AI dan respons copilot
   // yang membawa workflow hasil perakitan.
   const addAssembledWorkflow = (assembled: WorkflowDefinition) => {
-    setWorkflows((prev) => [assembled, ...prev]);
-    setActiveWorkflowId(assembled.id);
-    setSelectedNodeId(assembled.nodes[0]?.id ?? null);
+    const withWebhookKey: WorkflowDefinition = {
+      ...assembled,
+      webhookKey: assembled.webhookKey || createWebhookKey(),
+    };
+    setWorkflows((prev) => [withWebhookKey, ...prev]);
+    setActiveWorkflowId(withWebhookKey.id);
+    setSelectedNodeId(withWebhookKey.nodes[0]?.id ?? null);
     setNodeStatuses({});
     if (currentUser) {
-      void saveWorkflowToFirestore(assembled, currentUser.uid);
+      void saveWorkflowToFirestore(withWebhookKey, currentUser.uid);
     }
   };
 
@@ -802,12 +1005,58 @@ export default function App() {
     }
   };
 
-  // [F5] Guard runtime: jangan render studio bila daftar alur kosong
-  // (mis. localStorage korup) — semua handler mengasumsikan alur aktif ada.
-  if (!activeWorkflow) {
+  // Tunggu Firebase Auth agar data akun tidak sempat terbaca sebagai tamu.
+  if (identityUid === undefined) {
     return (
       <div className="h-screen w-full flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300">
-        <p className="text-sm">Memuat studio KinetikFlow…</p>
+        <Loader2 className="w-5 h-5 animate-spin text-slate-400" aria-label="Memuat sesi" />
+      </div>
+    );
+  }
+
+  // Workspace kosong adalah keadaan valid (tidak ada seed otomatis).
+  if (!activeWorkflow) {
+    return (
+      <div className="h-screen w-full flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+        <TopBar
+          activeView={activeView}
+          onChangeView={setActiveView}
+          onRunActiveWorkflow={() => undefined}
+          isRunning={false}
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((d) => !d)}
+          user={currentUser}
+          syncStatus={syncStatus}
+          isAuthLoading={isAuthLoading}
+          onSignIn={() => void handleGoogleSignIn()}
+          onSignOut={() => void handleSignOut()}
+          onToggleAiAssistant={() => setIsAiAssistantOpen((o) => !o)}
+          isAiAssistantOpen={isAiAssistantOpen}
+        />
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-md text-center">
+            <div className="mx-auto w-12 h-12 rounded-xl bg-blue-600 text-white flex items-center justify-center">
+              <Zap className="w-6 h-6" />
+            </div>
+            <h1 className="mt-4 font-display text-xl font-bold">
+              {currentUser && syncStatus === 'syncing'
+                ? 'Memuat workflow dari Cloud Firestore…'
+                : 'Belum ada alur kerja'}
+            </h1>
+            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+              Mulai dengan alur kosong atau rakit memakai AI. Tidak ada workflow contoh
+              maupun agen 24/7 yang diaktifkan tanpa persetujuan Anda.
+            </p>
+            <button
+              type="button"
+              onClick={handleCreateBlankWorkflow}
+              className="mt-5 h-10 px-4 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Buat Workflow Pertama
+            </button>
+          </div>
+        </main>
       </div>
     );
   }
@@ -896,19 +1145,17 @@ export default function App() {
                             {wf.nodes.length} node · {wf.active24x7 ? 'Aktif 24/7' : 'Manual'}
                           </p>
                         </button>
-                        {workflows.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDeleteWorkflow(wf.id);
-                            }}
-                            title={`Hapus ${wf.name}`}
-                            className="opacity-0 group-hover:opacity-100 p-1.5 mr-1 text-slate-400 hover:text-red-600 rounded cursor-pointer transition-opacity"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeleteWorkflow(wf.id);
+                          }}
+                          title={`Hapus ${wf.name}`}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 mr-1 text-slate-400 hover:text-red-600 rounded cursor-pointer transition-opacity"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     );
                   })}
@@ -1120,6 +1367,7 @@ export default function App() {
           {/* Right Node Inspector */}
           <NodeInspector
             node={selectedNode}
+            webhookKey={activeWorkflow.webhookKey}
             onUpdateNode={handleUpdateNode}
             onDuplicateNode={handleDuplicateNode}
             onDeleteNode={handleDeleteNode}
@@ -1141,6 +1389,7 @@ export default function App() {
             workflows={workflows}
             executions={executions}
             onToggle24x7={(id, active) => void handleToggle24x7(id, active)}
+            onUpdateInterval={(id, seconds) => void handleUpdateInterval(id, seconds)}
             onRunWorkflow={(wf) => {
               setActiveWorkflowId(wf.id);
               setActiveView('editor');
@@ -1167,7 +1416,11 @@ export default function App() {
         <Suspense fallback={<ViewFallback />}>
           <GoogleWorkspaceHub
             workflows={workflows}
-            onImportWorkflow={(imported) => {
+            onImportWorkflow={(rawImported) => {
+              const imported: WorkflowDefinition = {
+                ...rawImported,
+                webhookKey: rawImported.webhookKey || createWebhookKey(),
+              };
               setWorkflows((prev) => {
                 const existingIdx = prev.findIndex((w) => w.id === imported.id);
                 if (existingIdx !== -1) {

@@ -9,7 +9,11 @@ import { SEED_WORKFLOWS } from '../src/data/seedWorkflows';
 import type { ExecutionRun } from '../src/types/workflow';
 
 export function seedWorkflowsSnapshot() {
-  return SEED_WORKFLOWS.map((wf) => structuredClone(wf));
+  return SEED_WORKFLOWS.map((wf) => ({
+    ...structuredClone(wf),
+    // Seed adalah contoh, bukan job yang disetujui pengguna.
+    active24x7: false,
+  }));
 }
 
 export function buildDemoExecution(): ExecutionRun {

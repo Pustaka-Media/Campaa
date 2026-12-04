@@ -5,6 +5,8 @@
  * (POST/PUT /api/workflows, POST /api/workflows/run). Mencegah body
  * JSON arbitrer disimpan atau dieksekusi oleh server.            [K4]
  */
+import crypto from 'node:crypto';
+import { getTopologicalOrder } from '../src/utils/workflowEngine';
 import type {
   NodeCategory,
   SourcePort,
@@ -73,6 +75,7 @@ function validateNodeConfig(config: unknown, nodeId: string): string | null {
     headersJson: 8_000,
     bodyJson: 20_000,
     authHeaderName: 120,
+    authSecret: 4_000,
     conditionExpression: 500,
     transformMappingJson: 20_000,
     serviceName: 120,
@@ -188,6 +191,12 @@ export function validateWorkflowPayload(raw: unknown): ValidationResult {
   ) {
     return { ok: false, error: 'triggerType tidak valid.' };
   }
+  if (
+    raw.webhookKey !== undefined &&
+    (typeof raw.webhookKey !== 'string' || !/^[a-f0-9]{32,128}$/i.test(raw.webhookKey))
+  ) {
+    return { ok: false, error: 'webhookKey tidak valid.' };
+  }
 
   if (!Array.isArray(raw.nodes) || raw.nodes.length === 0 || raw.nodes.length > 100) {
     return { ok: false, error: 'nodes harus berupa array 1-100 item.' };
@@ -214,14 +223,34 @@ export function validateWorkflowPayload(raw: unknown): ValidationResult {
     edgeIds.add(edgeId);
   }
 
+  const { hasCycle } = getTopologicalOrder(
+    raw.nodes as WorkflowNode[],
+    raw.edges as WorkflowEdge[],
+  );
+  if (hasCycle) {
+    return { ok: false, error: 'Workflow mengandung koneksi melingkar (cycle).' };
+  }
+
   return { ok: true };
 }
 
 /** Normalisasi payload tervalidasi menjadi objek WorkflowDefinition bersih. */
-export function sanitizeWorkflowPayload(raw: unknown): WorkflowDefinition {
+export function sanitizeWorkflowPayload(
+  raw: unknown,
+  existing?: WorkflowDefinition,
+): WorkflowDefinition {
   const wf = raw as WorkflowDefinition;
+  const existingKey =
+    existing?.webhookKey && /^[a-f0-9]{32,128}$/i.test(existing.webhookKey)
+      ? existing.webhookKey
+      : undefined;
+  const incomingKey =
+    typeof wf.webhookKey === 'string' && /^[a-f0-9]{32,128}$/i.test(wf.webhookKey)
+      ? wf.webhookKey
+      : undefined;
   return {
     id: wf.id,
+    webhookKey: existingKey ?? incomingKey ?? crypto.randomBytes(24).toString('hex'),
     name: wf.name.trim(),
     description: typeof wf.description === 'string' ? wf.description : '',
     active24x7: Boolean(wf.active24x7),

@@ -77,7 +77,7 @@ export const NODE_PALETTE: NodePaletteItem[] = [
     defaultConfig: {
       method: 'POST',
       url: '/api/sandbox/crm-webhook',
-      authType: 'bearer',
+      authType: 'none',
       authHeaderName: 'Authorization',
       headersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
       bodyJson: JSON.stringify(
@@ -154,7 +154,7 @@ export const SEED_WORKFLOWS: WorkflowDefinition[] = [
     name: 'Otomasi Pesanan & Agen AI 24/7',
     description:
       'Memantau pesanan masuk real-time, menilai risiko & prioritas dengan Agen AI, lalu sinkron ke CRM dan WhatsApp.',
-    active24x7: true,
+    active24x7: false,
     scheduleIntervalSec: 45,
     triggerType: 'webhook',
     updatedAt: '2026-12-03T12:40:00Z',
@@ -237,7 +237,7 @@ export const SEED_WORKFLOWS: WorkflowDefinition[] = [
         config: {
           method: 'POST',
           url: '/api/sandbox/crm-webhook',
-          authType: 'bearer',
+          authType: 'none',
           authHeaderName: 'Authorization',
           headersJson: JSON.stringify({ 'Content-Type': 'application/json' }, null, 2),
           bodyJson: JSON.stringify(

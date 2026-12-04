@@ -1,9 +1,12 @@
 import { useState } from 'react';
 import { Copy, Play, Trash2, X } from 'lucide-react';
 import type { NodeConfig, WorkflowNode } from '../types/workflow';
+import { applyNodeAuthHeaders } from '../utils/httpAuth';
 
 interface NodeInspectorProps {
   node: WorkflowNode | null;
+  /** Kunci publik workflow untuk membentuk URL webhook ingress. */
+  webhookKey?: string;
   onUpdateNode: (id: string, patch: Partial<WorkflowNode>) => void;
   onDuplicateNode: (id: string) => void;
   onDeleteNode: (id: string) => void;
@@ -19,6 +22,7 @@ interface NodeInspectorProps {
 
 export function NodeInspector({
   node,
+  webhookKey,
   onUpdateNode,
   onDuplicateNode,
   onDeleteNode,
@@ -59,10 +63,20 @@ export function NodeInspector({
     if (!onQuickTestApi) return;
     setTestingApi(true);
     setApiTestOutput(null);
+    let parsedHeaders: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(node.config.headersJson || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        parsedHeaders = parsed as Record<string, string>;
+      }
+    } catch {
+      parsedHeaders = {};
+    }
+    const headersWithAuth = applyNodeAuthHeaders(parsedHeaders, node.config);
     const res = await onQuickTestApi(
       node.config.method || 'GET',
       node.config.url || node.config.targetEndpoint || '',
-      node.config.headersJson || '{}',
+      JSON.stringify(headersWithAuth),
       node.config.bodyJson || '',
     );
     setTestingApi(false);
@@ -153,6 +167,43 @@ export function NodeInspector({
                 <option value="manual">Pemicu Manual</option>
               </select>
             </div>
+            {(node.config.triggerKind || 'webhook') === 'webhook' && (
+              <div>
+                <label
+                  htmlFor="trigger-webhook-url"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  URL Webhook Masuk
+                </label>
+                {webhookKey ? (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="trigger-webhook-url"
+                      type="text"
+                      readOnly
+                      value={`${window.location.origin}/api/webhooks/${webhookKey}`}
+                      className="min-w-0 flex-1 h-9 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono text-[11px] text-slate-700 dark:text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      title="Salin URL webhook"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(
+                          `${window.location.origin}/api/webhooks/${webhookKey}`,
+                        );
+                      }}
+                      className="h-9 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Simpan workflow terlebih dahulu untuk membuat URL webhook.
+                  </p>
+                )}
+              </div>
+            )}
             <div>
               <label
                 htmlFor="trigger-payload"
@@ -272,6 +323,46 @@ export function NodeInspector({
                 </select>
               </div>
             </div>
+
+            {(node.config.authType || 'none') !== 'none' && (
+              <div className="grid grid-cols-1 gap-2">
+                <div>
+                  <label
+                    htmlFor="http-auth-header"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Nama Header Auth
+                  </label>
+                  <input
+                    id="http-auth-header"
+                    type="text"
+                    value={node.config.authHeaderName || ''}
+                    onChange={(e) => updateConfig({ authHeaderName: e.target.value })}
+                    placeholder={
+                      node.config.authType === 'api_key' ? 'X-API-Key' : 'Authorization'
+                    }
+                    className="w-full h-9 px-3 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="http-auth-secret"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    {node.config.authType === 'api_key' ? 'Nilai API Key' : 'Bearer Token'}
+                  </label>
+                  <input
+                    id="http-auth-secret"
+                    type="password"
+                    autoComplete="off"
+                    value={node.config.authSecret || ''}
+                    onChange={(e) => updateConfig({ authSecret: e.target.value })}
+                    placeholder="Secret tersimpan di workflow"
+                    className="w-full h-9 px-3 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+            )}
 
             <div>
               <label

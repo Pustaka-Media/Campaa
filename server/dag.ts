@@ -25,6 +25,7 @@ import {
   resolveTemplateString,
 } from '../src/utils/workflowEngine';
 import { DEFAULT_GEMINI_MODEL, withGeminiRetry } from './gemini';
+import { applyNodeAuthHeaders, hasRequiredAuthSecret } from '../src/utils/httpAuth';
 import {
   guardedFetch,
   readBodyCapped,
@@ -58,7 +59,10 @@ export async function executeWorkflowDag(
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
 
-  const { order } = getTopologicalOrder(workflow.nodes, workflow.edges);
+  const { order, hasCycle } = getTopologicalOrder(workflow.nodes, workflow.edges);
+  if (hasCycle) {
+    throw new Error('Workflow mengandung siklus dan tidak dapat dieksekusi.');
+  }
   const nodeMap = new Map(workflow.nodes.map((n) => [n.id, n]));
   const context: Record<string, unknown> = {
     input: customPayload ?? {},
@@ -68,7 +72,10 @@ export async function executeWorkflowDag(
 
   const branchDecisions = new Map<string, boolean>();
   const skippedNodeIds = new Set<string>();
-  const failedNodeIds = new Set<string>(); // [L1]
+  const failedNodeIds = new Set<string>();
+  // Node gagal atau node yang dilewati karena kegagalan leluhur. Berbeda dari
+  // skip akibat cabang kondisi, taint ini mematikan join downstream.
+  const failureTaintedNodeIds = new Set<string>();
   const steps: NodeExecutionStep[] = [];
   let runStatus: 'success' | 'error' = 'success';
 
@@ -76,22 +83,29 @@ export async function executeWorkflowDag(
     const node = nodeMap.get(nodeId);
     if (!node) continue;
 
-    // Apakah ada edge masuk yang masih aktif?
+    // Evaluasi edge masuk. Kegagalan pada SATU parent membuat join downstream
+    // ikut dilewati, walaupun parent lain sukses. Skip akibat cabang kondisi
+    // tidak menularkan kegagalan sehingga pola if/else tetap dapat merge.
     const incomingEdges = workflow.edges.filter((e) => e.target === nodeId);
     if (incomingEdges.length > 0) {
-      const anyActiveEdge = incomingEdges.some((edge) => {
-        if (skippedNodeIds.has(edge.source)) return false;
-        if (failedNodeIds.has(edge.source)) return false; // [L1] sumber gagal → cabang mati
-        const parentDecision = branchDecisions.get(edge.source);
-        if (parentDecision !== undefined && edge.sourcePort && edge.sourcePort !== 'default') {
-          if (edge.sourcePort === 'true') return parentDecision === true;
-          if (edge.sourcePort === 'false') return parentDecision === false;
-        }
-        return true;
-      });
-      if (!anyActiveEdge) {
-        const sourceFailed = incomingEdges.some((e) => failedNodeIds.has(e.source));
+      const hasFailedParent = incomingEdges.some((edge) =>
+        failureTaintedNodeIds.has(edge.source),
+      );
+      const anyActiveEdge =
+        !hasFailedParent &&
+        incomingEdges.some((edge) => {
+          if (skippedNodeIds.has(edge.source)) return false;
+          if (failedNodeIds.has(edge.source)) return false;
+          const parentDecision = branchDecisions.get(edge.source);
+          if (parentDecision !== undefined && edge.sourcePort && edge.sourcePort !== 'default') {
+            if (edge.sourcePort === 'true') return parentDecision === true;
+            if (edge.sourcePort === 'false') return parentDecision === false;
+          }
+          return true;
+        });
+      if (hasFailedParent || !anyActiveEdge) {
         skippedNodeIds.add(nodeId);
+        if (hasFailedParent) failureTaintedNodeIds.add(nodeId);
         steps.push({
           nodeId: node.id,
           nodeTitle: node.title,
@@ -100,7 +114,7 @@ export async function executeWorkflowDag(
           durationMs: 0,
           input: null,
           output: {
-            reason: sourceFailed
+            reason: hasFailedParent
               ? 'Dilewati karena node sebelumnya gagal'
               : 'Cabang kondisi tidak terpenuhi',
           },
@@ -130,11 +144,9 @@ export async function executeWorkflowDag(
         context.lastOutput = payload;
       } else if (node.category === 'ai_agent') {
         const promptRaw = node.config.userPromptTemplate || 'Analisis data berikut: {{input}}';
-        const resolvedPrompt = resolveTemplateString(promptRaw, {
-          ...context,
-          input: JSON.stringify(context.input, null, 2),
-          lastOutput: JSON.stringify(context.lastOutput, null, 2),
-        });
+        // resolveTemplateString sudah men-stringify object. Jangan ubah input
+        // menjadi string lebih dulu karena {{input.field}} harus tetap valid.
+        const resolvedPrompt = resolveTemplateString(promptRaw, context);
         // [L2] hormati pilihan model pada node; fallback ke model default.
         const model = node.config.model?.trim() || DEFAULT_GEMINI_MODEL;
         stepInput = { model, prompt: resolvedPrompt };
@@ -206,11 +218,23 @@ export async function executeWorkflowDag(
         const method =
           node.category === 'connector' ? 'POST' : (node.config.method ?? 'POST');
 
-        const parsedHeaders = safeParseJson(node.config.headersJson, {}) as Record<string, string>;
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          ...parsedHeaders,
-        };
+        if (!hasRequiredAuthSecret(node.config)) {
+          throw new Error(
+            `Secret autentikasi untuk node "${node.title}" belum diisi (authType: ${node.config.authType}).`,
+          );
+        }
+        const parsedHeadersRaw = safeParseJson(node.config.headersJson, {});
+        const parsedHeaders =
+          parsedHeadersRaw && typeof parsedHeadersRaw === 'object' && !Array.isArray(parsedHeadersRaw)
+            ? (parsedHeadersRaw as Record<string, string>)
+            : {};
+        const headers = applyNodeAuthHeaders(
+          {
+            'Content-Type': 'application/json',
+            ...parsedHeaders,
+          },
+          node.config,
+        );
 
         let bodyPayload: string | undefined;
         if (method !== 'GET') {
@@ -273,7 +297,8 @@ export async function executeWorkflowDag(
       });
     } catch (err) {
       runStatus = 'error';
-      failedNodeIds.add(node.id); // [L1] downstream node akan dilewati
+      failedNodeIds.add(node.id);
+      failureTaintedNodeIds.add(node.id);
       const message = err instanceof Error ? err.message : String(err);
       steps.push({
         nodeId: node.id,

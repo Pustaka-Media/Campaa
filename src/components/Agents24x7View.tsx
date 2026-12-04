@@ -5,6 +5,7 @@ interface Agents24x7ViewProps {
   workflows: WorkflowDefinition[];
   executions: ExecutionRun[];
   onToggle24x7: (workflowId: string, active: boolean) => void;
+  onUpdateInterval: (workflowId: string, seconds: number) => void;
   onRunWorkflow: (workflow: WorkflowDefinition) => void;
   onOpenInEditor: (workflowId: string) => void;
 }
@@ -13,6 +14,7 @@ export function Agents24x7View({
   workflows,
   executions,
   onToggle24x7,
+  onUpdateInterval,
   onRunWorkflow,
   onOpenInEditor,
 }: Agents24x7ViewProps) {
@@ -73,7 +75,27 @@ export function Agents24x7View({
                         <span className="font-mono tabular-nums">{wf.nodes.length} node</span>
                       </td>
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {wf.scheduleIntervalSec} detik
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <input
+                            key={`${wf.id}-${wf.scheduleIntervalSec}`}
+                            type="number"
+                            min={10}
+                            max={86400}
+                            step={5}
+                            defaultValue={wf.scheduleIntervalSec}
+                            aria-label={`Interval scheduler ${wf.name}`}
+                            title="Interval scheduler (10-86400 detik). Perubahan disimpan saat fokus keluar."
+                            onBlur={(e) => {
+                              const value = Number(e.currentTarget.value);
+                              if (Number.isFinite(value)) onUpdateInterval(wf.id, value);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') e.currentTarget.blur();
+                            }}
+                            className="w-20 h-8 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-right text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                          />
+                          <span>detik</span>
+                        </div>
                       </td>
                       <td className="py-3.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
                         {runCount}
